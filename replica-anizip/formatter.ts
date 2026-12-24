@@ -1,0 +1,618 @@
+/**
+ * Pure episode mapping & ani.zip-compatible output formatter.
+ *
+ * Uses SIMPLYAKIB/Mappings entries from cache.ts as the single source of truth
+ * for IDs, Tvdb_Season, and Tmdb_Season ranges.
+ */
+
+import type { MappingEntry, SeasonRange } from './cache.js'
+
+export interface EpisodeSkeleton {
+  episodeNumber: number
+  episodeKey: string
+  TvdbSeason: number | null
+  TvdbEpisode: number | null
+  TmdbSeason: number | null
+  TmdbEpisode: number | null
+  AbsoluteEpisode: number | null
+}
+
+export interface FormattedEpisode {
+  TvdbSeason: number | null
+  TvdbEpisode: number | null
+  TmdbSeason: number | null
+  TmdbEpisode: number | null
+  AbsoluteEpisode: number | null
+  Title: Record<string, string>
+  AirDate: string | null
+  Runtime: number | null
+  Overview: string | null
+  Image: string | null
+  Episode: string
+  AnidbEid: number | null
+  Rating: string | null
+}
+
+export interface EpisodeMetadataPatch {
+  title?: Record<string, string>
+  airDate?: string | null
+  runtime?: number | null
+  overview?: string | null
+  image?: string | null
+  anidbEid?: number | null
+  length?: number | null
+  airdate?: string | null
+  rating?: string | null
+  summary?: string | null
+}
+
+export interface AnimeImage {
+  coverType: string
+  url: string
+}
+
+export interface AniListScheduleInfo {
+  status: string | null
+  episodes?: number | null
+  nextAiringEpisode: number | null
+  duration: number | null
+  startDate: string | null
+  averageScore: number | null
+  description: string | null
+}
+
+export interface LiveMetadata {
+  titles: Record<string, string>
+  images: AnimeImage[]
+  episodesByKey: Map<string, EpisodeMetadataPatch>
+  episodesByTvdbCoord: Map<string, EpisodeMetadataPatch>
+  episodesByTmdbCoord: Map<string, EpisodeMetadataPatch>
+  tmdbSeasonStarts?: Map<number, number>
+  details?: {
+    airDate?: string | null
+    runtime?: number | null
+    overview?: string | null
+    rating?: string | null
+  }
+  anilist?: AniListScheduleInfo
+}
+
+export interface MetadataSourcePlan {
+  isMovie: boolean
+  isSpecialAnime: boolean
+  useTvdb: boolean
+  useTmdb: boolean
+  primaryProvider: 'tmdb' | 'tvdb' | 'none'
+}
+
+export interface AniZipFormattedOutput {
+  titles: Record<string, string>
+  episodes?: Record<string, FormattedEpisode>
+  episodeCount?: number
+  specialCount?: number
+  overview?: string | null
+  airDate?: string | null
+  runtime?: number | null
+  rating?: string | null
+  images: AnimeImage[]
+  mappings: Record<string, unknown>
+}
+
+interface ExpandedSlot {
+  season: number
+  episode: number
+}
+
+const KNOWN_NON_ID_KEYS = new Set(['Tvdb_Season', 'Tmdb_Season', 'Type'])
+
+const STANDARD_ID_KEY_MAP = new Map<string, string>([
+  ['AnimePlanet_Id', 'animeplanet_id'],
+  ['Kitsu_Id', 'kitsu_id'],
+  ['MyAnimeList_Id', 'mal_id'],
+  ['Anilist_Id', 'anilist_id'],
+  ['AniSearch_Id', 'anisearch_id'],
+  ['AniDb_Id', 'anidb_id'],
+  ['LiveChart_Id', 'livechart_id'],
+  ['Tvdb_Id', 'thetvdb_id'],
+  ['Imdb_Id', 'imdb_id'],
+  ['Tmdb_Id', 'themoviedb_id'],
+  ['Simkl_Id', 'simkl_id'],
+  ['AnimeNewsNetwork_Id', 'animenewsnetwork_id'],
+  ['AnimeCountdown_Id', 'animecountdown_id'],
+  ['Id', 'id']
+])
+
+function toSnakeLower(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[-\s_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase()
+}
+
+export function normalizeTypeForOutput(rawType: string | null | undefined): string | null {
+  if (!rawType) return null
+  const clean = rawType.trim().toLowerCase()
+  if (clean === 'tv show' || clean === 'tv') return 'TV'
+  if (clean === 'tv short' || clean === 'tv_short') return 'TV_SHORT'
+  if (clean === 'movie') return 'MOVIE'
+  if (clean === 'special') return 'SPECIAL'
+  if (clean === 'ova') return 'OVA'
+  if (clean === 'ona') return 'ONA'
+  if (clean === 'music') return 'MUSIC'
+  return rawType.trim().toUpperCase().replace(/\s+/g, '_')
+}
+
+/**
+ * Decides whether to use TVDB or TMDB:
+ * - For movies: ALWAYS use TMDB (never TVDB).
+ * - For non-movies: use TVDB if Tvdb_Id exists; otherwise fall back to TMDB.
+ */
+export function getMetadataSourcePlan(entry: MappingEntry): MetadataSourcePlan {
+  const typeNorm = normalizeTypeForOutput(entry.Type)
+  const isMovie = typeNorm === 'MOVIE'
+  const isSpecialAnime = typeNorm === 'SPECIAL'
+
+  const hasTvdbId = typeof entry.Tvdb_Id === 'number' && entry.Tvdb_Id > 0
+  const hasTmdbId = typeof entry.Tmdb_Id === 'number' && entry.Tmdb_Id > 0
+
+  if (isMovie) {
+    return {
+      isMovie: true,
+      isSpecialAnime: false,
+      useTvdb: false,
+      useTmdb: hasTmdbId,
+      primaryProvider: hasTmdbId ? 'tmdb' : 'none'
+    }
+  }
+
+  if (hasTvdbId) {
+    return {
+      isMovie: false,
+      isSpecialAnime,
+      useTvdb: true,
+      useTmdb: false,
+      primaryProvider: 'tvdb'
+    }
+  }
+
+  return {
+    isMovie: false,
+    isSpecialAnime,
+    useTvdb: false,
+    useTmdb: hasTmdbId,
+    primaryProvider: hasTmdbId ? 'tmdb' : 'none'
+  }
+}
+
+export interface SeasonBounds {
+  min: number
+  max: number
+}
+
+/**
+ * Computes the first (min) and last (max) episode number seen per season
+ * from a live coordinate map keyed by "<season>:<episode>".
+ */
+export function computeSeasonBounds(
+  coordMap: Map<string, EpisodeMetadataPatch> | undefined
+): Map<number, SeasonBounds> {
+  const bounds = new Map<number, SeasonBounds>()
+  if (!coordMap || coordMap.size === 0) return bounds
+
+  for (const key of coordMap.keys()) {
+    const parts = key.split(':')
+    if (parts.length !== 2) continue
+    const season = Number(parts[0])
+    const ep = Number(parts[1])
+    if (!Number.isInteger(season) || season < 0 || !Number.isInteger(ep) || ep <= 0) continue
+
+    const existing = bounds.get(season)
+    if (!existing) {
+      bounds.set(season, { min: ep, max: ep })
+    } else {
+      if (ep < existing.min) existing.min = ep
+      if (ep > existing.max) existing.max = ep
+    }
+  }
+  return bounds
+}
+
+/**
+ * Returns true when an entry has multiple positive TMDB seasons and a later season
+ * resets to `start: 1`, meaning TMDB may actually use continuous numbering (e.g. One Piece S2 -> 62).
+ */
+export function needsTmdbSeasonOffsetCheck(entry: MappingEntry): boolean {
+  if (typeof entry.Tmdb_Id !== 'number' || entry.Tmdb_Id <= 0) return false
+  if (!Array.isArray(entry.Tmdb_Season) || entry.Tmdb_Season.length < 2) return false
+  const seenSeasons = new Set<number>()
+  let hasResetAfterFirst = false
+  for (const block of entry.Tmdb_Season) {
+    if (!block || typeof block !== 'object') continue
+    const s = Number(block.season)
+    if (!Number.isInteger(s) || s <= 0) continue
+    if (seenSeasons.size > 0 && !seenSeasons.has(s) && block.start === 1) {
+      hasResetAfterFirst = true
+    }
+    seenSeasons.add(s)
+  }
+  return seenSeasons.size >= 2 && hasResetAfterFirst
+}
+
+/**
+ * Expands ordered `{ season, start, end }` blocks into a flat sequential list.
+ * - Whole season null/empty -> [] (no mapping).
+ * - `start: null` -> very first episode of that season (`bounds.min`, defaulting to 1).
+ * - `end: null` -> very last episode of that season (`bounds.max`, or `fallbackEndMax` if given).
+ * - Both `start: null` and `end: null` -> full season from first to last episode.
+ * - When `seasonStartOverrides` (or live `bounds.min > 1`) shows a season actually starts above 1
+ *   while the block has `start: 1`, shifts the block so exact continuous episode numbers are kept.
+ */
+export function expandSeasonRanges(
+  ranges: SeasonRange[] | null | undefined,
+  seasonBounds?: Map<number, SeasonBounds>,
+  fallbackEndMax?: number | null,
+  seasonStartOverrides?: Map<number, number>
+): ExpandedSlot[] {
+  if (!Array.isArray(ranges) || ranges.length === 0) return []
+
+  const slots: ExpandedSlot[] = []
+  for (const block of ranges) {
+    if (!block || typeof block !== 'object') continue
+    const season = Number(block.season)
+    if (!Number.isInteger(season) || season < 0) continue
+
+    const bounds = seasonBounds?.get(season)
+    const startRaw = block.start
+    const endRaw = block.end
+
+    const startMissing = startRaw === null || startRaw === undefined
+    const endMissing = endRaw === null || endRaw === undefined
+
+    let shift = 0
+    let start: number
+    if (startMissing) {
+      start = bounds ? bounds.min : 1
+    } else {
+      start = Number(startRaw)
+      if (!Number.isInteger(start) || start < 0) continue
+      if (season > 0 && start === 1) {
+        const overrideStart = seasonStartOverrides?.get(season)
+        const actualStart =
+          typeof overrideStart === 'number' && Number.isInteger(overrideStart) && overrideStart > 1
+            ? overrideStart
+            : bounds && bounds.min > 1
+              ? bounds.min
+              : null
+        if (actualStart !== null) {
+          shift = actualStart - start
+          start = actualStart
+        }
+      }
+    }
+
+    let end: number
+    if (endMissing) {
+      if (bounds) {
+        end = bounds.max
+      } else if (
+        typeof fallbackEndMax === 'number' &&
+        Number.isInteger(fallbackEndMax) &&
+        fallbackEndMax >= start
+      ) {
+        end = fallbackEndMax
+      } else if (!startMissing) {
+        end = start
+      } else {
+        // Both start & end are null and no bounds are available anywhere for this season
+        continue
+      }
+    } else {
+      end = Number(endRaw) + shift
+      if (!Number.isInteger(end) || end < start) continue
+    }
+
+    // Clamp `start: null` if explicit end is smaller than bounds.min
+    if (startMissing && end < start) {
+      start = Math.min(1, end)
+    }
+
+    if (end < start) continue
+    // Guard against corrupted huge ranges
+    if (end - start > 5000) continue
+
+    for (let ep = start; ep <= end; ep++) {
+      slots.push({ season, episode: ep })
+    }
+  }
+  return slots
+}
+
+function hasOpenEndedBlock(ranges: SeasonRange[] | null | undefined): boolean {
+  if (!Array.isArray(ranges)) return false
+  return ranges.some(b => b && (b.end === null || b.end === undefined))
+}
+
+/**
+ * Builds sequential episode skeletons (1, 2, 3...) from Tvdb_Season and Tmdb_Season.
+ * Returns null when no season mapping exists (so caller emits only show/movie details).
+ *
+ * AbsoluteEpisode rules:
+ * - Unsigned positive integer (1, 2, 3...).
+ * - For normal anime: excludes Season 0 / special placements (gives them null).
+ * - For Special anime (Type === "Special"): counts all its episodes (1, 2, 3...).
+ */
+export function buildEpisodeSkeletons(
+  entry: MappingEntry,
+  metadata?: LiveMetadata
+): EpisodeSkeleton[] | null {
+  const tvdbBounds = computeSeasonBounds(metadata?.episodesByTvdbCoord)
+  const tmdbBounds = computeSeasonBounds(metadata?.episodesByTmdbCoord)
+  const anilistEpCount =
+    typeof metadata?.anilist?.episodes === 'number' && metadata.anilist.episodes > 0
+      ? metadata.anilist.episodes
+      : null
+
+  let tvdbSlots = expandSeasonRanges(entry.Tvdb_Season, tvdbBounds, null)
+  let tmdbSlots = expandSeasonRanges(
+    entry.Tmdb_Season,
+    tmdbBounds,
+    null,
+    metadata?.tmdbSeasonStarts
+  )
+
+  // If one side has an open-ended `end: null` and lacked its own live season bounds,
+  // expand it up to the other side's resolved count (or AniList episode count)
+  if (hasOpenEndedBlock(entry.Tvdb_Season) && tvdbBounds.size === 0) {
+    const fallbackMax =
+      Array.isArray(entry.Tvdb_Season) && entry.Tvdb_Season.length === 1
+        ? tmdbSlots.length > 0
+          ? tmdbSlots.length
+          : anilistEpCount
+        : null
+    if (fallbackMax) {
+      tvdbSlots = expandSeasonRanges(entry.Tvdb_Season, tvdbBounds, fallbackMax)
+    }
+  }
+
+  if (hasOpenEndedBlock(entry.Tmdb_Season) && tmdbBounds.size === 0) {
+    const fallbackMax =
+      Array.isArray(entry.Tmdb_Season) && entry.Tmdb_Season.length === 1
+        ? tvdbSlots.length > 0
+          ? tvdbSlots.length
+          : anilistEpCount
+        : null
+    if (fallbackMax) {
+      tmdbSlots = expandSeasonRanges(
+        entry.Tmdb_Season,
+        tmdbBounds,
+        fallbackMax,
+        metadata?.tmdbSeasonStarts
+      )
+    }
+  }
+
+  const totalCount = Math.max(tvdbSlots.length, tmdbSlots.length)
+  if (totalCount === 0) {
+    return null
+  }
+
+  const isSpecialAnime = normalizeTypeForOutput(entry.Type) === 'SPECIAL'
+  const skeletons: EpisodeSkeleton[] = []
+  let absoluteCounter = 0
+
+  for (let i = 0; i < totalCount; i++) {
+    const tvdb = tvdbSlots[i] ?? null
+    const tmdb = tmdbSlots[i] ?? null
+    const epNum = i + 1
+
+    const primarySeason = tvdb ? tvdb.season : tmdb ? tmdb.season : null
+    const isSeasonZeroSpecial = primarySeason === 0
+
+    let absoluteEpisode: number | null = null
+    if (isSpecialAnime) {
+      absoluteCounter++
+      absoluteEpisode = absoluteCounter
+    } else if (primarySeason !== null && !isSeasonZeroSpecial) {
+      absoluteCounter++
+      absoluteEpisode = absoluteCounter
+    }
+
+    skeletons.push({
+      episodeNumber: epNum,
+      episodeKey: String(epNum),
+      TvdbSeason: tvdb ? tvdb.season : null,
+      TvdbEpisode: tvdb ? tvdb.episode : null,
+      TmdbSeason: tmdb ? tmdb.season : null,
+      TmdbEpisode: tmdb ? tmdb.episode : null,
+      AbsoluteEpisode: absoluteEpisode
+    })
+  }
+
+  return skeletons
+}
+
+function parseAirDateMs(value: string | null | undefined): number | null {
+  if (!value || typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  const isoLike = /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? `${trimmed}T00:00:00Z` : trimmed
+  const ms = Date.parse(isoLike)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Checks if an episode has already aired.
+ * Future dates, AniList nextAiringEpisode+, and NOT_YET_RELEASED shows are excluded.
+ */
+export function hasEpisodeAired(
+  episodeNumber: number,
+  airDate: string | null,
+  airdate: string | null,
+  anilistInfo: AniListScheduleInfo | undefined,
+  nowMs: number
+): boolean {
+  if (anilistInfo?.status === 'NOT_YET_RELEASED') {
+    return false
+  }
+
+  if (
+    typeof anilistInfo?.nextAiringEpisode === 'number' &&
+    anilistInfo.nextAiringEpisode > 0 &&
+    episodeNumber >= anilistInfo.nextAiringEpisode
+  ) {
+    return false
+  }
+
+  const airDateMs = parseAirDateMs(airDate)
+  if (airDateMs !== null && airDateMs > nowMs) {
+    return false
+  }
+
+  const anidbAirdateMs = parseAirDateMs(airdate)
+  if (airDateMs === null && anidbAirdateMs !== null && anidbAirdateMs > nowMs) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * Builds the `mappings` object matching api.ani.zip keys AND preserving any extra/future IDs
+ * added to SIMPLYAKIB/Mappings automatically.
+ */
+export function buildMappingsObject(entry: MappingEntry): Record<string, unknown> {
+  const tmdbVal =
+    entry.Tmdb_Id !== null && entry.Tmdb_Id !== undefined ? String(entry.Tmdb_Id) : null
+
+  const mappings: Record<string, unknown> = {
+    animeplanet_id: entry.AnimePlanet_Id ?? null,
+    kitsu_id: entry.Kitsu_Id ?? null,
+    mal_id: entry.MyAnimeList_Id ?? null,
+    type: normalizeTypeForOutput(entry.Type),
+    anilist_id: entry.Anilist_Id ?? null,
+    anisearch_id: entry.AniSearch_Id ?? null,
+    anidb_id: entry.AniDb_Id ?? null,
+    notifymoe_id: ('NotifyMoe_Id' in entry ? entry.NotifyMoe_Id : null) ?? null,
+    livechart_id: entry.LiveChart_Id ?? null,
+    thetvdb_id: entry.Tvdb_Id ?? null,
+    imdb_id: entry.Imdb_Id ?? null,
+    themoviedb_id: tmdbVal,
+    simkl_id: entry.Simkl_Id ?? null,
+    animenewsnetwork_id: entry.AnimeNewsNetwork_Id ?? null,
+    animecountdown_id: entry.AnimeCountdown_Id ?? null,
+    id: entry.Id ?? null
+  }
+
+  // Automatically include any new/extra ID fields added to SIMPLYAKIB/Mappings in the future
+  for (const [key, value] of Object.entries(entry)) {
+    if (KNOWN_NON_ID_KEYS.has(key) || STANDARD_ID_KEY_MAP.has(key)) continue
+    if (key === 'NotifyMoe_Id') continue
+    const outKey = toSnakeLower(key)
+    if (!(outKey in mappings)) {
+      mappings[outKey] = value ?? null
+    }
+  }
+
+  return mappings
+}
+
+export function createEmptyMetadata(): LiveMetadata {
+  return {
+    titles: {},
+    images: [],
+    episodesByKey: new Map(),
+    episodesByTvdbCoord: new Map(),
+    episodesByTmdbCoord: new Map()
+  }
+}
+
+/**
+ * Formats a SIMPLYAKIB/Mappings entry + live uncached metadata into the exact requested shape:
+ * - titles
+ * - episodes (ONLY when Tvdb_Season or Tmdb_Season exists; NO S1/S2 keys; NO unaired episodes;
+ *   field order: TvdbSeason, TvdbEpisode, TmdbSeason, TmdbEpisode, AbsoluteEpisode,
+ *   Title, AirDate, Runtime, Overview, Image, Episode, AnidbEid, Rating)
+ * - episodeCount / specialCount (when episodes exist)
+ * - images
+ * - mappings (ani.zip keys + all extra/future IDs)
+ */
+export function formatAniZipEntry(
+  entry: MappingEntry,
+  metadata: LiveMetadata = createEmptyMetadata(),
+  nowMs: number = Date.now()
+): AniZipFormattedOutput {
+  const mappings = buildMappingsObject(entry)
+  const skeletons = buildEpisodeSkeletons(entry, metadata)
+
+  // No season mapping exists (movies or unmapped entries): return ONLY details, no episodes!
+  if (!skeletons) {
+    const detailsOut: AniZipFormattedOutput = {
+      titles: metadata.titles,
+      ...(metadata.details?.overview !== undefined ? { overview: metadata.details.overview } : {}),
+      ...(metadata.details?.airDate !== undefined ? { airDate: metadata.details.airDate } : {}),
+      ...(metadata.details?.runtime !== undefined ? { runtime: metadata.details.runtime } : {}),
+      ...(metadata.details?.rating !== undefined ? { rating: metadata.details.rating } : {}),
+      images: metadata.images,
+      mappings
+    }
+    return detailsOut
+  }
+
+  const episodes: Record<string, FormattedEpisode> = {}
+  let episodeCount = 0
+  let specialCount = 0
+
+  for (const slot of skeletons) {
+    const tvdbCoord =
+      slot.TvdbSeason !== null && slot.TvdbEpisode !== null
+        ? `${slot.TvdbSeason}:${slot.TvdbEpisode}`
+        : null
+    const tmdbCoord =
+      slot.TmdbSeason !== null && slot.TmdbEpisode !== null
+        ? `${slot.TmdbSeason}:${slot.TmdbEpisode}`
+        : null
+
+    const meta =
+      (tvdbCoord ? metadata.episodesByTvdbCoord.get(tvdbCoord) : undefined) ??
+      (tmdbCoord ? metadata.episodesByTmdbCoord.get(tmdbCoord) : undefined) ??
+      metadata.episodesByKey.get(slot.episodeKey) ??
+      {}
+
+    if (!hasEpisodeAired(slot.episodeNumber, meta.airDate ?? null, meta.airdate ?? null, metadata.anilist, nowMs)) {
+      continue
+    }
+
+    const formatted: FormattedEpisode = {
+      TvdbSeason: slot.TvdbSeason,
+      TvdbEpisode: slot.TvdbEpisode,
+      TmdbSeason: slot.TmdbSeason,
+      TmdbEpisode: slot.TmdbEpisode,
+      AbsoluteEpisode: slot.AbsoluteEpisode,
+      Title: meta.title && Object.keys(meta.title).length > 0 ? meta.title : {},
+      AirDate: meta.airDate ?? meta.airdate ?? null,
+      Runtime: meta.runtime ?? meta.length ?? metadata.anilist?.duration ?? null,
+      Overview: meta.overview ?? meta.summary ?? null,
+      Image: meta.image ?? null,
+      Episode: slot.episodeKey,
+      AnidbEid: meta.anidbEid ?? null,
+      Rating: meta.rating ?? null
+    }
+
+    episodes[slot.episodeKey] = formatted
+    episodeCount++
+    if (slot.TvdbSeason === 0 || (slot.TvdbSeason === null && slot.TmdbSeason === 0)) {
+      specialCount++
+    }
+  }
+
+  return {
+    titles: metadata.titles,
+    episodes,
+    episodeCount,
+    specialCount,
+    images: metadata.images,
+    mappings
+  }
+}
