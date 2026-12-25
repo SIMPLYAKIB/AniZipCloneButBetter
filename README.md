@@ -129,9 +129,9 @@ All caching is handled inside `cache.ts` through replaceable store adapters (`Ca
    - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day** in small gzip-compressed chunks (256 entries per chunk) so lookups decompress only the needed chunk.
    - Automatically detects every tracker ID field in repository order up to right before `Tvdb_Season`:
      `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`.
-   - Replaces the entire cache atomically when empty, after 1 day, or when a requested ID is missing.
+   - Clears the old mappings cache first, then fetches a fresh copy when empty, after 1 day, or when a requested ID is missing.
 2. **Sub schedule cache (`subScheduleCache`)**
-   - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes** as a single gzip-compressed index keyed by AniList `id`.
+   - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes** as a single gzip-compressed index keyed by AniList `id` (never cleared or recached on an anime miss).
 3. **Episode cache (`episodeCache`)**
    - Caches formatted responses for **1 day** by default so repeated lookups skip external metadata calls.
    - Stores each cached entry compressed with **gzip** at `CACHE_GZIP_LEVEL` and serves the pre-compressed buffer directly when `CACHE_GZIP_LEVEL` matches `RESPONSE_GZIP_LEVEL`.

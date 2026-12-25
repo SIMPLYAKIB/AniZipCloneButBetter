@@ -7,9 +7,11 @@
  *    - Auto-detects all ID fields in exact ranking order up to right before `Tvdb_Season`.
  *    - Stored gzip-compressed in small chunks (`MAPPINGS_CHUNK_SIZE`) at `CACHE_GZIP_LEVEL`
  *      and counted under the shared `CACHE_MAX_MB` RAM budget.
- *    - Replaces the WHOLE cache atomically when empty, expired (1 day), or on an ID miss.
+ *    - Clears the old mappings cache first, then fetches a fresh one when empty,
+ *      expired (1 day), or on an ID miss.
  * 2. Sub airing schedule cache (`subScheduleCache`):
  *    - Fetches from SIMPLYAKIB/AnimeSchedules `sub.json` for 30 minutes (`SUB_CACHE_TTL_MS`).
+ *    - Never cleared or recached on an anime miss; only refreshes on its 30-minute timer.
  *    - Stored gzip-compressed at `CACHE_GZIP_LEVEL` and counted under the shared
  *      `CACHE_MAX_MB` RAM budget.
  * 3. Episode response cache (`episodeCache`):
@@ -516,6 +518,11 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       return inFlightRefresh
     }
 
+    // Deliberately drop the old mappings cache FIRST before fetching the new one
+    // to prevent holding both datasets in RAM at the same time.
+    store.clear()
+    notifySize()
+
     inFlightRefresh = (async () => {
       const res = await fetchImpl(sourceUrl, {
         cache: 'no-store',
@@ -631,21 +638,32 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       )
     }
 
-    let { snapshot, recached } = await ensureFreshCache()
+    let { snapshot, recached }: { snapshot: MappingsCacheSnapshot | null; recached: boolean } =
+      await ensureFreshCache()
     let field = snapshot.queryParamToField[normalizedParam]
 
     if (!field && !recached) {
+      const previousSupportedParams = snapshot.supportedQueryParams
+      // Release local reference so the old mappings cache can be freed before fetching.
+      snapshot = null
       try {
         snapshot = await replaceWholeCache()
         recached = true
         field = snapshot.queryParamToField[normalizedParam]
       } catch (err) {
-        console.error('[cache] Unknown-param recache failed, keeping existing cache:', err)
+        console.error(
+          '[cache] Unknown-param recache failed after clearing old mappings cache:',
+          err
+        )
+        throw new UnsupportedParamError(paramName, previousSupportedParams)
       }
     }
 
-    if (!field) {
-      throw new UnsupportedParamError(paramName, snapshot.supportedQueryParams)
+    if (!field || !snapshot) {
+      throw new UnsupportedParamError(
+        paramName,
+        snapshot ? snapshot.supportedQueryParams : SUPPORTED_QUERY_PARAMS
+      )
     }
 
     const ids = [...new Set(String(rawValue).split(',').map(part => part.trim()).filter(Boolean))]
@@ -657,6 +675,8 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
 
     const hasValidIdSyntax = ids.some(id => normalizeLookupKey(field, id) !== null)
     if (!read.foundAll && hasValidIdSyntax && !recached) {
+      // Release local reference so the old mappings cache can be freed before fetching.
+      snapshot = null
       try {
         snapshot = await replaceWholeCache()
         recached = true
@@ -664,7 +684,10 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
         field = nextField
         read = readFromSnapshot(snapshot, field, ids)
       } catch (err) {
-        console.error('[cache] Miss-triggered recache failed, keeping existing cache:', err)
+        console.error(
+          '[cache] Miss-triggered recache failed after clearing old mappings cache:',
+          err
+        )
       }
     }
 
