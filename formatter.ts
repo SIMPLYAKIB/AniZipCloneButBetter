@@ -51,6 +51,13 @@ export interface AnimeImage {
   url: string
 }
 
+export interface AnimeImagesObject {
+  Banner: string | null
+  Poster: string | null
+  Logo: string | null
+  Background: string | null
+}
+
 export interface AniListScheduleInfo {
   status: string | null
   episodes?: number | null
@@ -92,10 +99,10 @@ export interface MetadataSourcePlan {
 }
 
 export interface AniZipFormattedOutput {
-  titles: Record<string, string>
-  episodes: Record<string, FormattedEpisode> | null
-  images: AnimeImage[]
-  mappings: Record<string, unknown>
+  Titles: Record<string, string>
+  Episodes: Record<string, FormattedEpisode> | null
+  Artworks: AnimeImagesObject
+  Mappings: Record<string, unknown>
 }
 
 interface ExpandedSlot {
@@ -105,39 +112,33 @@ interface ExpandedSlot {
 
 const KNOWN_NON_ID_KEYS = new Set(['Id', 'Tvdb_Season', 'Tmdb_Season', 'Type'])
 
-const STANDARD_ID_KEY_MAP = new Map<string, string>([
-  ['AnimePlanet_Id', 'animeplanet_id'],
-  ['Kitsu_Id', 'kitsu_id'],
-  ['MyAnimeList_Id', 'mal_id'],
-  ['Anilist_Id', 'anilist_id'],
-  ['AniSearch_Id', 'anisearch_id'],
-  ['AniDb_Id', 'anidb_id'],
-  ['LiveChart_Id', 'livechart_id'],
-  ['Tvdb_Id', 'thetvdb_id'],
-  ['Imdb_Id', 'imdb_id'],
-  ['Tmdb_Id', 'themoviedb_id'],
-  ['Simkl_Id', 'simkl_id'],
-  ['AnimeNewsNetwork_Id', 'animenewsnetwork_id'],
-  ['AnimeCountdown_Id', 'animecountdown_id'],
-  ['Annict_Id', 'annict_id'],
-  ['Trakt_Id', 'trakt_id'],
-  ['Shoboi_Id', 'shoboi_id'],
-  ['Notify_Id', 'notify_id'],
-  ['Hikka_Id', 'hikka_id'],
-  ['Kaize_Id', 'kaize_id'],
-  ['Nautiljon_Id', 'nautiljon_id'],
-  ['SilverYasha_Id', 'silveryasha_id'],
-  ['Otakotaku_Id', 'otakotaku_id'],
-  ['Letterboxd_Id', 'letterboxd_id']
-])
+const REPO_ID_KEYS = [
+  'Anilist_Id',
+  'MyAnimeList_Id',
+  'AniDb_Id',
+  'Kitsu_Id',
+  'Tmdb_Id',
+  'Tvdb_Id',
+  'Imdb_Id',
+  'Simkl_Id',
+  'AnimePlanet_Id',
+  'AniSearch_Id',
+  'LiveChart_Id',
+  'AnimeNewsNetwork_Id',
+  'AnimeCountdown_Id',
+  'Annict_Id',
+  'Trakt_Id',
+  'Shoboi_Id',
+  'Notify_Id',
+  'Hikka_Id',
+  'Kaize_Id',
+  'Nautiljon_Id',
+  'SilverYasha_Id',
+  'Otakotaku_Id',
+  'Letterboxd_Id'
+] as const
 
-function toSnakeLower(key: string): string {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/[-\s_]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .toLowerCase()
-}
+const REPO_ID_KEY_SET = new Set<string>(REPO_ID_KEYS)
 
 export function normalizeTypeForOutput(rawType: string | null | undefined): string | null {
   if (!rawType) return null
@@ -488,51 +489,29 @@ export function hasEpisodeAired(
 }
 
 /**
- * Builds the `mappings` object containing all tracker IDs (never the internal row `Id`),
- * any future extra ID fields added to SIMPLYAKIB/Mappings automatically, and `type` last.
+ * Builds the `Mappings` object in the exact field order and capitalization of SIMPLYAKIB/Mappings
+ * (excluding internal row `Id`, `Tvdb_Season`, and `Tmdb_Season`), automatically including any
+ * future extra ID fields, and placing `Type` last.
  */
 export function buildMappingsObject(entry: MappingEntry): Record<string, unknown> {
-  const tmdbVal =
-    entry.Tmdb_Id !== null && entry.Tmdb_Id !== undefined ? String(entry.Tmdb_Id) : null
+  const mappings: Record<string, unknown> = {}
 
-  const mappings: Record<string, unknown> = {
-    animeplanet_id: entry.AnimePlanet_Id ?? null,
-    kitsu_id: entry.Kitsu_Id ?? null,
-    mal_id: entry.MyAnimeList_Id ?? null,
-    anilist_id: entry.Anilist_Id ?? null,
-    anisearch_id: entry.AniSearch_Id ?? null,
-    anidb_id: entry.AniDb_Id ?? null,
-    livechart_id: entry.LiveChart_Id ?? null,
-    thetvdb_id: entry.Tvdb_Id ?? null,
-    imdb_id: entry.Imdb_Id ?? null,
-    themoviedb_id: tmdbVal,
-    simkl_id: entry.Simkl_Id ?? null,
-    animenewsnetwork_id: entry.AnimeNewsNetwork_Id ?? null,
-    animecountdown_id: entry.AnimeCountdown_Id ?? null,
-    annict_id: entry.Annict_Id ?? null,
-    trakt_id: entry.Trakt_Id ?? null,
-    shoboi_id: entry.Shoboi_Id ?? null,
-    notify_id: entry.Notify_Id ?? null,
-    hikka_id: entry.Hikka_Id ?? null,
-    kaize_id: entry.Kaize_Id ?? null,
-    nautiljon_id: entry.Nautiljon_Id ?? null,
-    silveryasha_id: entry.SilverYasha_Id ?? null,
-    otakotaku_id: entry.Otakotaku_Id ?? null,
-    letterboxd_id: entry.Letterboxd_Id ?? null
+  for (const key of REPO_ID_KEYS) {
+    mappings[key] = entry[key] ?? null
   }
 
   // Automatically include any new/extra ID fields added to SIMPLYAKIB/Mappings in the future
   for (const [key, value] of Object.entries(entry)) {
-    if (KNOWN_NON_ID_KEYS.has(key) || STANDARD_ID_KEY_MAP.has(key)) continue
-    const outKey = toSnakeLower(key)
-    if (outKey === 'id' || outKey === 'type') continue
-    if (!(outKey in mappings)) {
-      mappings[outKey] = value ?? null
+    if (KNOWN_NON_ID_KEYS.has(key) || REPO_ID_KEY_SET.has(key)) continue
+    const lower = key.toLowerCase()
+    if (lower === 'id' || lower === 'type') continue
+    if (!(key in mappings)) {
+      mappings[key] = value ?? null
     }
   }
 
-  // Place `type` at the very end
-  mappings.type = entry.Type ?? null
+  // Place `Type` at the very end
+  mappings.Type = entry.Type ?? null
 
   return mappings
 }
@@ -547,14 +526,37 @@ export function createEmptyMetadata(): LiveMetadata {
   }
 }
 
-function pickMovieImage(images: AnimeImage[]): string | null {
-  if (!Array.isArray(images) || images.length === 0) return null
-  const preferredOrder = ['Fanart', 'Banner', 'Poster']
-  for (const type of preferredOrder) {
-    const match = images.find(img => img?.coverType === type && img?.url)
-    if (match) return match.url
+function normalizeImageKey(raw: unknown): keyof AnimeImagesObject | null {
+  if (typeof raw !== 'string') return null
+  const lower = raw.trim().toLowerCase().replace(/[\s_-]+/g, '')
+  if (lower === 'banner') return 'Banner'
+  if (lower === 'poster') return 'Poster'
+  if (lower === 'logo' || lower === 'clearlogo') return 'Logo'
+  if (lower === 'background' || lower === 'fanart' || lower === 'backdrop') return 'Background'
+  return null
+}
+
+function buildImagesObject(images: AnimeImage[] | null | undefined): AnimeImagesObject {
+  const out: AnimeImagesObject = {
+    Banner: null,
+    Poster: null,
+    Logo: null,
+    Background: null
   }
-  return images.find(img => img?.url)?.url ?? null
+  if (!Array.isArray(images)) return out
+  for (const img of images) {
+    const key = normalizeImageKey(img?.coverType)
+    const url = typeof img?.url === 'string' ? img.url.trim() : ''
+    if (!key || !url) continue
+    if (out[key] === null) {
+      out[key] = url
+    }
+  }
+  return out
+}
+
+function pickMovieImage(images: AnimeImagesObject): string | null {
+  return images.Background ?? images.Banner ?? images.Poster ?? null
 }
 
 function buildFallbackSkeletons(metadata: LiveMetadata): EpisodeSkeleton[] {
@@ -619,14 +621,14 @@ function mergeEpisodeField<T>(...values: Array<T | null | undefined>): T | null 
 
 /**
  * Formats a SIMPLYAKIB/Mappings entry + live metadata into:
- * `{ titles, episodes, images, mappings }`
+ * `{ Titles, Episodes, Artworks, Mappings }`
  *
- * - `titles`: cleaned localized show/movie titles (no null/empty values).
- * - `episodes`: sequential episode map with 13 PascalCase fields (movies emit ONLY "1").
- * - `images`: array of `{ coverType, url }` artwork entries.
- * - `mappings`: all tracker IDs (never row `Id`), with `type` placed last.
+ * - `Titles`: cleaned localized show/movie titles (no null/empty values).
+ * - `Episodes`: sequential episode map with 13 PascalCase fields (movies emit ONLY "1").
+ * - `Artworks`: flat `{ Banner, Poster, Logo, Background }` object (direct URL or `null`).
+ * - `Mappings`: all tracker IDs in exact repo order/capitalization (never row `Id`), with `Type` last.
  * - Unavailable coordinates stay `null` instead of being omitted.
- * - Field fallback priority: TVDB -> TMDB -> byKey (ani.zip / Kitsu).
+ * - Field fallback priority: TVDB -> TMDB -> byKey (Kitsu).
  * - NO S1/S2 keys and NO unaired episodes.
  */
 function buildAniListFallbackOutput(
@@ -650,9 +652,12 @@ function buildAniListFallbackOutput(
     metadata.images.find(img => img?.coverType === 'Poster' && img?.url)?.url ??
     null
 
-  const images: AnimeImage[] = []
-  if (bannerUrl) images.push({ coverType: 'Banner', url: bannerUrl })
-  if (posterUrl) images.push({ coverType: 'Poster', url: posterUrl })
+  const images: AnimeImagesObject = {
+    Banner: bannerUrl,
+    Poster: posterUrl,
+    Logo: null,
+    Background: null
+  }
 
   let episodeCount = 0
   if (anilist) {
@@ -693,10 +698,10 @@ function buildAniListFallbackOutput(
   }
 
   return {
-    titles,
-    episodes,
-    images,
-    mappings: buildMappingsObject(entry)
+    Titles: titles,
+    Episodes: episodes,
+    Artworks: images,
+    Mappings: buildMappingsObject(entry)
   }
 }
 
@@ -733,6 +738,7 @@ export function formatAniZipEntry(
     skeletons = mappedSkeletons ?? buildFallbackSkeletons(metadata)
   }
 
+  const images = buildImagesObject(metadata.images)
   const episodes: Record<string, FormattedEpisode> = {}
 
   for (const slot of skeletons) {
@@ -807,7 +813,7 @@ export function formatAniZipEntry(
         tvdbMeta?.image,
         tmdbMeta?.image,
         keyMeta?.image,
-        isMovie ? pickMovieImage(metadata.images) : null
+        isMovie ? pickMovieImage(images) : null
       ),
       Episode: slot.episodeKey,
       AnidbEid: mergeEpisodeField(tvdbMeta?.anidbEid, tmdbMeta?.anidbEid, keyMeta?.anidbEid),
@@ -822,21 +828,10 @@ export function formatAniZipEntry(
     episodes[slot.episodeKey] = formatted
   }
 
-  const images = Array.isArray(metadata.images)
-    ? metadata.images.filter(
-        img =>
-          img &&
-          typeof img.coverType === 'string' &&
-          img.coverType.trim().length > 0 &&
-          typeof img.url === 'string' &&
-          img.url.trim().length > 0
-      )
-    : []
-
   return {
-    titles: cleanTitles(metadata.titles),
-    episodes: Object.keys(episodes).length > 0 ? episodes : null,
-    images,
-    mappings: buildMappingsObject(entry)
+    Titles: cleanTitles(metadata.titles),
+    Episodes: Object.keys(episodes).length > 0 ? episodes : null,
+    Artworks: images,
+    Mappings: buildMappingsObject(entry)
   }
 }

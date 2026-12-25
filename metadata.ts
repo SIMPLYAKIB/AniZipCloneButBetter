@@ -7,8 +7,8 @@
  * - IDs and season ranges ALWAYS come from cache.ts (SIMPLYAKIB/Mappings).
  * - Source priority:
  *     - Movies: ALWAYS TMDB (if TMDB_API_KEY set) + AniList + Kitsu (never TVDB).
- *     - Non-movies WITH Tvdb_Id: TVDB v4 (if TVDB_API_KEY set) + TVMaze (by Tvdb_Id) + AniList + Kitsu + ani.zip metadata enrichment.
- *     - Non-movies WITHOUT Tvdb_Id (using Tmdb_Id): TMDB (if TMDB_API_KEY set) + AniList + Kitsu + ani.zip metadata enrichment.
+ *     - Non-movies WITH Tvdb_Id: TVDB v4 (if TVDB_API_KEY set) + TVMaze (by Tvdb_Id) + AniList + Kitsu (and TMDB fallback).
+ *     - Non-movies WITHOUT Tvdb_Id (using Tmdb_Id): TMDB (if TMDB_API_KEY set) + AniList + Kitsu.
  */
 
 import type { MappingEntry } from './cache.js'
@@ -25,8 +25,124 @@ import {
 const REQUEST_TIMEOUT_MS = 6_000
 
 let cachedTvdbToken: { token: string; expiresAt: number } | null = null
+let cachedTvdbArtworkTypes: {
+  series: Map<number, string>
+  season: Map<number, string>
+  expiresAt: number
+} | null = null
+
+const ARTWORK_ORDER = ['Banner', 'Poster', 'Logo', 'Background'] as const
 
 const JAPANESE_CHAR_RE = /[\u3040-\u30ff\u4e00-\u9faf]/
+
+function getLeastSeasonNumber(ranges: MappingEntry['Tvdb_Season']): number | null {
+  if (!Array.isArray(ranges) || ranges.length === 0) return null
+  let minPositive: number | null = null
+  let hasZero = false
+  for (const block of ranges) {
+    if (!block || typeof block !== 'object') continue
+    const s = Number(block.season)
+    if (!Number.isInteger(s) || s < 0) continue
+    if (s === 0) {
+      hasZero = true
+    } else if (minPositive === null || s < minPositive) {
+      minPositive = s
+    }
+  }
+  return minPositive ?? (hasZero ? 0 : null)
+}
+
+function normalizeArtworkUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed
+  if (trimmed.startsWith('/')) return `https://artworks.thetvdb.com${trimmed}`
+  return `https://artworks.thetvdb.com/${trimmed}`
+}
+
+function normalizeCoverType(raw: unknown): (typeof ARTWORK_ORDER)[number] | null {
+  if (typeof raw !== 'string') return null
+  const clean = raw.trim()
+  if (!clean) return null
+  const lower = clean.toLowerCase().replace(/[\s_-]+/g, '')
+  if (lower === 'banner') return 'Banner'
+  if (lower === 'poster') return 'Poster'
+  if (lower === 'logo' || lower === 'clearlogo') return 'Logo'
+  if (lower === 'background' || lower === 'fanart' || lower === 'backdrop') return 'Background'
+  return null
+}
+
+function mergeImages(...sources: Array<AnimeImage[] | null | undefined>): AnimeImage[] {
+  const byType = new Map<string, AnimeImage>()
+  for (const list of sources) {
+    if (!Array.isArray(list)) continue
+    for (const img of list) {
+      const coverType = normalizeCoverType(img?.coverType)
+      const url = typeof img?.url === 'string' ? img.url.trim() : ''
+      if (!coverType || !url) continue
+      if (!byType.has(coverType)) {
+        byType.set(coverType, { coverType, url })
+      }
+    }
+  }
+
+  const ordered: AnimeImage[] = []
+  for (const type of ARTWORK_ORDER) {
+    const found = byType.get(type)
+    if (found) ordered.push(found)
+  }
+  return ordered
+}
+
+function pickBestTmdbImage(items: unknown): string | null {
+  if (!Array.isArray(items) || items.length === 0) return null
+  const langRank = (raw: unknown): number => {
+    const val = typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : null
+    return val === 'en' ? 0 : 1
+  }
+  let best: { filePath: string; rank: number; votes: number } | null = null
+  for (const item of items as Array<{
+    file_path?: unknown
+    iso_639_1?: unknown
+    vote_average?: unknown
+    vote_count?: unknown
+  }>) {
+    if (typeof item?.file_path !== 'string' || !item.file_path.trim()) continue
+    const rank = langRank(item.iso_639_1)
+    const votes =
+      (typeof item.vote_count === 'number' ? item.vote_count : 0) * 10 +
+      (typeof item.vote_average === 'number' ? item.vote_average : 0)
+    if (!best || rank < best.rank || (rank === best.rank && votes > best.votes)) {
+      best = { filePath: item.file_path.trim(), rank, votes }
+    }
+  }
+  return best ? `https://image.tmdb.org/t/p/original${best.filePath}` : null
+}
+
+function extractTmdbImages(
+  imagesJson: any,
+  fallbackPosterPath?: unknown,
+  fallbackBackdropPath?: unknown
+): AnimeImage[] {
+  const out: AnimeImage[] = []
+  const posterUrl =
+    pickBestTmdbImage(imagesJson?.posters) ??
+    (typeof fallbackPosterPath === 'string' && fallbackPosterPath.trim()
+      ? `https://image.tmdb.org/t/p/original${fallbackPosterPath.trim()}`
+      : null)
+  const logoUrl = pickBestTmdbImage(imagesJson?.logos)
+  const bgUrl =
+    pickBestTmdbImage(imagesJson?.backdrops) ??
+    (typeof fallbackBackdropPath === 'string' && fallbackBackdropPath.trim()
+      ? `https://image.tmdb.org/t/p/original${fallbackBackdropPath.trim()}`
+      : null)
+
+  if (posterUrl) out.push({ coverType: 'Poster', url: posterUrl })
+  if (logoUrl) out.push({ coverType: 'Logo', url: logoUrl })
+  if (bgUrl) out.push({ coverType: 'Background', url: bgUrl })
+  return out
+}
 
 function stripHtml(text: string | null | undefined): string | null {
   if (!text || typeof text !== 'string') return null
@@ -102,7 +218,7 @@ async function fetchAniListMetadata(anilistId: number): Promise<{
   images: AnimeImage[]
   info: AniListScheduleInfo
 } | null> {
-  const query = `query($id:Int){Media(id:$id,type:ANIME){status episodes duration averageScore description(asHtml:false) startDate{year month day} title{english romaji native} coverImage{extraLarge large} bannerImage nextAiringEpisode{episode}}}`
+  const query = `query($id:Int){Media(id:$id,type:ANIME){status episodes duration averageScore description(asHtml:false) startDate{year month day} title{english romaji native} coverImage{extraLarge large medium} bannerImage nextAiringEpisode{episode}}}`
 
   const json = await fetchJsonNoCache('https://graphql.anilist.co', {
     method: 'POST',
@@ -121,11 +237,10 @@ async function fetchAniListMetadata(anilistId: number): Promise<{
   const bannerImage = typeof media.bannerImage === 'string' && media.bannerImage.trim()
     ? media.bannerImage.trim()
     : null
+  const rawCover =
+    media.coverImage?.extraLarge || media.coverImage?.large || media.coverImage?.medium || null
   const posterImage =
-    typeof (media.coverImage?.extraLarge || media.coverImage?.large) === 'string' &&
-    String(media.coverImage?.extraLarge || media.coverImage?.large).trim()
-      ? String(media.coverImage.extraLarge || media.coverImage.large).trim()
-      : null
+    typeof rawCover === 'string' && rawCover.trim() ? rawCover.trim() : null
 
   const images: AnimeImage[] = []
   if (bannerImage) images.push({ coverType: 'Banner', url: bannerImage })
@@ -150,68 +265,6 @@ async function fetchAniListMetadata(anilistId: number): Promise<{
       }
     }
   }
-}
-
-async function fetchAniZipMetadata(entry: MappingEntry): Promise<{
-  titles: Record<string, string>
-  images: AnimeImage[]
-  byKey: Map<string, EpisodeMetadataPatch>
-  byTvdbCoord: Map<string, EpisodeMetadataPatch>
-} | null> {
-  const query =
-    entry.Anilist_Id
-      ? `anilist_id=${entry.Anilist_Id}`
-      : entry.MyAnimeList_Id
-        ? `mal_id=${entry.MyAnimeList_Id}`
-        : entry.AniDb_Id
-          ? `anidb_id=${entry.AniDb_Id}`
-          : null
-
-  if (!query) return null
-
-  const json = await fetchJsonNoCache(`https://api.ani.zip/mappings?${query}`)
-  if (!json || typeof json !== 'object') return null
-
-  const titles: Record<string, string> =
-    json.titles && typeof json.titles === 'object' ? { ...json.titles } : {}
-
-  const images: AnimeImage[] = Array.isArray(json.images)
-    ? json.images.filter((img: any) => img?.coverType && img?.url).map((img: any) => ({
-        coverType: String(img.coverType),
-        url: String(img.url)
-      }))
-    : []
-
-  const byKey = new Map<string, EpisodeMetadataPatch>()
-  const byTvdbCoord = new Map<string, EpisodeMetadataPatch>()
-
-  if (json.episodes && typeof json.episodes === 'object') {
-    for (const [epKey, rawEp] of Object.entries<any>(json.episodes)) {
-      // Strictly skip S1, S2, etc. special keys
-      if (!/^\d+$/.test(epKey)) continue
-      if (!rawEp || typeof rawEp !== 'object') continue
-
-      const patch: EpisodeMetadataPatch = {
-        title: rawEp.title && typeof rawEp.title === 'object' ? { ...rawEp.title } : undefined,
-        airDate: rawEp.airDate ?? null,
-        runtime: typeof rawEp.runtime === 'number' ? rawEp.runtime : null,
-        overview: rawEp.overview ?? null,
-        image: rawEp.image ?? null,
-        anidbEid: typeof rawEp.anidbEid === 'number' ? rawEp.anidbEid : null,
-        length: typeof rawEp.length === 'number' ? rawEp.length : null,
-        airdate: rawEp.airdate ?? null,
-        rating: rawEp.rating !== undefined && rawEp.rating !== null ? String(rawEp.rating) : null,
-        summary: rawEp.summary ?? null
-      }
-
-      mergeCoord(byKey, epKey, patch)
-      if (Number.isInteger(rawEp.seasonNumber) && Number.isInteger(rawEp.episodeNumber)) {
-        mergeCoord(byTvdbCoord, `${rawEp.seasonNumber}:${rawEp.episodeNumber}`, patch)
-      }
-    }
-  }
-
-  return { titles, images, byKey, byTvdbCoord }
 }
 
 async function fetchTvMazeEpisodesByTvdb(tvdbId: number): Promise<Map<string, EpisodeMetadataPatch>> {
@@ -337,6 +390,177 @@ async function getTvdbAuthToken(): Promise<string | null> {
   return token
 }
 
+async function getTvdbArtworkTypeMaps(
+  token: string
+): Promise<{ series: Map<number, string>; season: Map<number, string> }> {
+  if (cachedTvdbArtworkTypes && Date.now() < cachedTvdbArtworkTypes.expiresAt) {
+    return {
+      series: cachedTvdbArtworkTypes.series,
+      season: cachedTvdbArtworkTypes.season
+    }
+  }
+
+  const json = await fetchJsonNoCache('https://api4.thetvdb.com/v4/artwork/types', {
+    headers: { Authorization: `Bearer ${token}` }
+  })
+
+  const series = new Map<number, string>()
+  const season = new Map<number, string>()
+  if (Array.isArray(json?.data)) {
+    for (const item of json.data) {
+      const id = Number(item?.id)
+      const normalized = normalizeCoverType(item?.name)
+      if (!Number.isInteger(id) || !normalized) continue
+      if (item?.recordType === 'series') series.set(id, normalized)
+      else if (item?.recordType === 'season') season.set(id, normalized)
+    }
+  }
+
+  if (series.size > 0 || season.size > 0) {
+    // Reference data (not episode data), refreshed weekly
+    cachedTvdbArtworkTypes = { series, season, expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 }
+  }
+  return { series, season }
+}
+
+function pickBestTvdbArtworks(
+  artworks: unknown,
+  typeMap: Map<number, string>,
+  fallbackPoster: unknown
+): AnimeImage[] {
+  const langRank = (raw: unknown): number => {
+    const val = typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : null
+    return val === 'eng' ? 0 : 1
+  }
+
+  const bestByType = new Map<string, { url: string; rank: number; score: number }>()
+  if (Array.isArray(artworks)) {
+    for (const art of artworks as Array<{ type?: unknown; image?: unknown; language?: unknown; score?: unknown }>) {
+      const typeId = Number(art?.type)
+      const coverType = typeMap.get(typeId)
+      if (!coverType) continue
+      const url = normalizeArtworkUrl(art?.image)
+      if (!url) continue
+      const rank = langRank(art?.language)
+      const score = typeof art?.score === 'number' && Number.isFinite(art.score) ? art.score : 0
+      const prev = bestByType.get(coverType)
+      if (!prev || rank < prev.rank || (rank === prev.rank && score > prev.score)) {
+        bestByType.set(coverType, { url, rank, score })
+      }
+    }
+  }
+
+  const images: AnimeImage[] = []
+  for (const [coverType, picked] of bestByType.entries()) {
+    images.push({ coverType, url: picked.url })
+  }
+
+  const mainImage = normalizeArtworkUrl(fallbackPoster)
+  if (mainImage && !bestByType.has('Poster')) {
+    images.push({ coverType: 'Poster', url: mainImage })
+  }
+
+  return mergeImages(images)
+}
+
+const TVDB_LANG_TO_ISO: Record<string, string> = {
+  eng: 'en',
+  jpn: 'ja',
+  deu: 'de',
+  fra: 'fr',
+  spa: 'es',
+  ita: 'it',
+  por: 'pt',
+  rus: 'ru',
+  kor: 'ko',
+  pol: 'pl',
+  ukr: 'uk',
+  bul: 'bg',
+  zho: 'zh-Hans'
+}
+
+function extractTvdbTitles(data: any): Record<string, string> {
+  const titles: Record<string, string> = {}
+  const nameTranslations = data?.translations?.nameTranslations
+  if (Array.isArray(nameTranslations)) {
+    for (const item of nameTranslations) {
+      if (item?.isAlias) continue
+      const iso = TVDB_LANG_TO_ISO[String(item?.language || '').toLowerCase()]
+      const text = typeof item?.name === 'string' ? item.name.trim() : ''
+      if (iso && text && !(iso in titles)) {
+        titles[iso] = text
+      }
+    }
+  }
+  const mainName = typeof data?.name === 'string' ? data.name.trim() : ''
+  if (mainName) {
+    if (JAPANESE_CHAR_RE.test(mainName)) {
+      if (!titles.ja) titles.ja = mainName
+    } else if (!titles.en) {
+      titles.en = mainName
+    }
+  }
+  const origName = typeof data?.originalName === 'string' ? data.originalName.trim() : ''
+  if (origName && String(data?.originalLanguage || '').toLowerCase() === 'jpn' && !titles.ja) {
+    titles.ja = origName
+  }
+  return titles
+}
+
+async function fetchTvdbSeriesMetadata(
+  tvdbId: number,
+  targetSeason: number | null = null
+): Promise<{ titles: Record<string, string>; seasonImages: AnimeImage[]; seriesImages: AnimeImage[] }> {
+  const token = await getTvdbAuthToken()
+  if (!token) return { titles: {}, seasonImages: [], seriesImages: [] }
+
+  const [typeMaps, extJson] = await Promise.all([
+    getTvdbArtworkTypeMaps(token),
+    fetchJsonNoCache(`https://api4.thetvdb.com/v4/series/${tvdbId}/extended?meta=translations`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+  ])
+
+  const data = extJson?.data
+  if (!data || typeof data !== 'object') return { titles: {}, seasonImages: [], seriesImages: [] }
+
+  const titles = extractTvdbTitles(data)
+  const seriesImages = pickBestTvdbArtworks(data.artworks, typeMaps.series, data.image)
+
+  // If the entry maps to a specific season (or multiple, using the lowest non-zero season; 0 only when alone), collect its artworks separately.
+  let seasonImages: AnimeImage[] = []
+  if (targetSeason !== null && Array.isArray(data.seasons)) {
+    const matching = (data.seasons as Array<{ id?: unknown; number?: unknown; image?: unknown; type?: { id?: unknown; name?: unknown; type?: unknown } }>).filter(
+      s => Number(s?.number) === targetSeason && Number.isInteger(Number(s?.id))
+    )
+    const official = matching.find(
+      s =>
+        s.type?.type === 'official' ||
+        Number(s.type?.id) === 1 ||
+        String(s.type?.name || '').toLowerCase() === 'aired order'
+    )
+    const target = official ?? matching[0]
+    if (target) {
+      const seasonExt = await fetchJsonNoCache(
+        `https://api4.thetvdb.com/v4/seasons/${Number(target.id)}/extended`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      )
+      const sData = seasonExt?.data
+      seasonImages = pickBestTvdbArtworks(
+        sData?.artworks,
+        typeMaps.season,
+        sData?.image ?? target.image
+      )
+    }
+  }
+
+  return {
+    titles,
+    seasonImages,
+    seriesImages
+  }
+}
+
 async function fetchTvdbEpisodesOptional(
   tvdbId: number,
   estimatedEpisodeCount = 100
@@ -427,13 +651,40 @@ async function fetchTvdbEpisodesOptional(
   return byCoord
 }
 
+async function fetchTmdbArtworksOnly(
+  tmdbId: number,
+  targetSeason: number | null = null
+): Promise<{ seasonImages: AnimeImage[]; seriesImages: AnimeImage[] }> {
+  const apiKey = process.env.TMDB_API_KEY?.trim()
+  if (!apiKey) return { seasonImages: [], seriesImages: [] }
+
+  // Omit `language` and `include_image_language` so TMDB returns all languages for English-first, top-voted fallback
+  const [seriesImagesJson, seasonImagesJson] = await Promise.all([
+    fetchJsonNoCache(
+      `https://api.themoviedb.org/3/tv/${tmdbId}/images?api_key=${encodeURIComponent(apiKey)}`
+    ),
+    targetSeason !== null
+      ? fetchJsonNoCache(
+          `https://api.themoviedb.org/3/tv/${tmdbId}/season/${targetSeason}/images?api_key=${encodeURIComponent(apiKey)}`
+        )
+      : Promise.resolve(null)
+  ])
+
+  return {
+    seasonImages: targetSeason !== null ? extractTmdbImages(seasonImagesJson) : [],
+    seriesImages: extractTmdbImages(seriesImagesJson)
+  }
+}
+
 async function fetchTmdbOptional(
   tmdbId: number,
   isMovie: boolean,
-  preferredSeasons?: number[]
+  preferredSeasons?: number[],
+  targetSeason: number | null = null
 ): Promise<{
   titles: Record<string, string>
-  images: AnimeImage[]
+  seasonImages: AnimeImage[]
+  seriesImages: AnimeImage[]
   details?: LiveMetadata['details']
   byCoord: Map<string, EpisodeMetadataPatch>
 } | null> {
@@ -442,12 +693,21 @@ async function fetchTmdbOptional(
 
   const path = isMovie ? `movie/${tmdbId}` : `tv/${tmdbId}`
   const knownSeasons = !isMovie && preferredSeasons ? preferredSeasons.slice(0, 40) : []
+  const seasonImageTarget = !isMovie && targetSeason !== null ? targetSeason : null
 
-  // Fire show/movie details AND every known season URL simultaneously at once
-  const [json, ...knownSeasonJsons] = await Promise.all([
+  // Fetch details separately from `/images` (no language filter) so all artwork languages are returned
+  const [json, imagesJson, seasonImagesJson, ...knownSeasonJsons] = await Promise.all([
     fetchJsonNoCache(
       `https://api.themoviedb.org/3/${path}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
     ),
+    fetchJsonNoCache(
+      `https://api.themoviedb.org/3/${path}/images?api_key=${encodeURIComponent(apiKey)}`
+    ),
+    seasonImageTarget !== null
+      ? fetchJsonNoCache(
+          `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonImageTarget}/images?api_key=${encodeURIComponent(apiKey)}`
+        )
+      : Promise.resolve(null),
     ...knownSeasons.map(seasonNum =>
       fetchJsonNoCache(
         `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNum}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
@@ -463,13 +723,14 @@ async function fetchTmdbOptional(
   if (enTitle) titles.en = String(enTitle)
   if (origTitle && json.original_language === 'ja') titles.ja = String(origTitle)
 
-  const images: AnimeImage[] = []
-  if (json.backdrop_path) {
-    images.push({ coverType: 'Fanart', url: `https://image.tmdb.org/t/p/original${json.backdrop_path}` })
+  let seasonImages: AnimeImage[] = []
+  if (seasonImageTarget !== null) {
+    const targetIdx = knownSeasons.indexOf(seasonImageTarget)
+    const targetSeasonDetails = targetIdx !== -1 ? knownSeasonJsons[targetIdx] : null
+    seasonImages = extractTmdbImages(seasonImagesJson, targetSeasonDetails?.poster_path)
   }
-  if (json.poster_path) {
-    images.push({ coverType: 'Poster', url: `https://image.tmdb.org/t/p/original${json.poster_path}` })
-  }
+
+  const seriesImages = extractTmdbImages(imagesJson, json.poster_path, json.backdrop_path)
 
   const byCoord = new Map<string, EpisodeMetadataPatch>()
   const addSeasonEpisodes = (seasonNum: number, sJson: any) => {
@@ -516,7 +777,8 @@ async function fetchTmdbOptional(
 
   return {
     titles,
-    images,
+    seasonImages,
+    seriesImages,
     details: {
       airDate: (isMovie ? json.release_date : json.first_air_date) ?? null,
       runtime: typeof json.runtime === 'number' ? json.runtime : null,
@@ -754,30 +1016,45 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
     return meta
   }
 
-  let [anilistRes, anizipRes, tvdbRes, tmdbRes, kitsuRes, tmdbStartsRes] = await Promise.all([
-    entry.Anilist_Id ? fetchAniListMetadata(entry.Anilist_Id) : Promise.resolve(null),
-    fetchAniZipMetadata(entry),
-    plan.useTvdb && hasSeasonData && entry.Tvdb_Id
-      ? fetchTvdbEpisodesOptional(entry.Tvdb_Id, estimatedEps)
-      : Promise.resolve(null),
-    fetchTmdbUpfront
-      ? fetchTmdbOptional(entry.Tmdb_Id!, plan.isMovie, preferredTmdbSeasons)
-      : Promise.resolve(null),
-    entry.Kitsu_Id ? fetchKitsuEpisodes(entry.Kitsu_Id, plan.isMovie ? 1 : 2) : Promise.resolve(null),
-    needSeparateOffsetFetch ? resolveTmdbSeasonStartsLive(entry) : Promise.resolve(undefined)
-  ])
+  const targetTvdbSeason = !plan.isMovie ? getLeastSeasonNumber(entry.Tvdb_Season) : null
+  const targetTmdbSeason = !plan.isMovie ? getLeastSeasonNumber(entry.Tmdb_Season) : null
+
+  const fetchTmdbArtworksUpfront = canUseTmdb && !fetchTmdbUpfront && !plan.isMovie
+
+  let [anilistRes, tvdbRes, tvdbMetaRes, tmdbRes, tmdbArtRes, kitsuRes, tmdbStartsRes] =
+    await Promise.all([
+      entry.Anilist_Id ? fetchAniListMetadata(entry.Anilist_Id) : Promise.resolve(null),
+      plan.useTvdb && hasSeasonData && entry.Tvdb_Id
+        ? fetchTvdbEpisodesOptional(entry.Tvdb_Id, estimatedEps)
+        : Promise.resolve(null),
+      plan.useTvdb && entry.Tvdb_Id && hasTvdbKey
+        ? fetchTvdbSeriesMetadata(entry.Tvdb_Id, targetTvdbSeason)
+        : Promise.resolve({ titles: {}, seasonImages: [] as AnimeImage[], seriesImages: [] as AnimeImage[] }),
+      fetchTmdbUpfront
+        ? fetchTmdbOptional(entry.Tmdb_Id!, plan.isMovie, preferredTmdbSeasons, targetTmdbSeason)
+        : Promise.resolve(null),
+      fetchTmdbArtworksUpfront
+        ? fetchTmdbArtworksOnly(entry.Tmdb_Id!, targetTmdbSeason)
+        : Promise.resolve(null),
+      entry.Kitsu_Id ? fetchKitsuEpisodes(entry.Kitsu_Id, plan.isMovie ? 1 : 2) : Promise.resolve(null),
+      needSeparateOffsetFetch ? resolveTmdbSeasonStartsLive(entry) : Promise.resolve(undefined)
+    ])
 
   // If TVDB was attempted but returned nothing or missed episodes, fall back to TMDB.
   const tvdbReturnedNothing =
     !tvdbRes || tvdbRes.size === 0 || (estimatedEps > 0 && tvdbRes.size < estimatedEps)
   if (!tmdbRes && canUseTmdb && plan.useTvdb && tvdbReturnedNothing) {
-    tmdbRes = await fetchTmdbOptional(entry.Tmdb_Id!, plan.isMovie, preferredTmdbSeasons)
+    tmdbRes = await fetchTmdbOptional(
+      entry.Tmdb_Id!,
+      plan.isMovie,
+      preferredTmdbSeasons,
+      targetTmdbSeason
+    )
   }
 
   // If primary sources already cover the mapped episodes, only allow slow TVMaze a short 250ms grace window;
   // if primary sources missed episodes, wait for TVMaze in full.
   const primaryEpisodeCount = Math.max(
-    anizipRes?.byKey.size ?? 0,
     tvdbRes?.size ?? 0,
     tmdbRes?.byCoord.size ?? 0
   )
@@ -795,29 +1072,29 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
     meta.tmdbSeasonStarts = tmdbStartsRes
   }
 
-  // Merge titles: rich multilingual set (ani.zip) + TMDB + AniList fill
+  // Merge titles directly from TVDB, TMDB, and AniList (AniList wins for exact entry title, e.g. specials).
   meta.titles = {
-    ...(anilistRes?.titles || {}),
+    ...(tvdbMetaRes?.titles || {}),
     ...(tmdbRes?.titles || {}),
-    ...(anizipRes?.titles || {})
+    ...(anilistRes?.titles || {})
   }
 
-  // Prefer TVDB artworks (via ani.zip) for shows, TMDB artworks for movies / no-TVDB shows, then AniList
-  if (plan.isMovie || !plan.useTvdb) {
-    meta.images =
-      tmdbRes?.images?.length
-        ? tmdbRes.images
-        : anizipRes?.images?.length
-          ? anizipRes.images
-          : anilistRes?.images || []
-  } else {
-    meta.images =
-      anizipRes?.images?.length
-        ? anizipRes.images
-        : tmdbRes?.images?.length
-          ? tmdbRes.images
-          : anilistRes?.images || []
-  }
+  // Field-by-field fallback:
+  // TV shows with Tvdb_Id: TVDB season -> TMDB season -> TVDB series -> TMDB series -> AniList.
+  // Movies / no Tvdb_Id:   TMDB season -> TMDB series/movie -> AniList.
+  const tmdbSeasonImages = tmdbRes?.seasonImages ?? tmdbArtRes?.seasonImages
+  const tmdbSeriesImages = tmdbRes?.seriesImages ?? tmdbArtRes?.seriesImages
+
+  meta.images =
+    plan.isMovie || !plan.useTvdb
+      ? mergeImages(tmdbSeasonImages, tmdbSeriesImages, anilistRes?.images)
+      : mergeImages(
+          tvdbMetaRes.seasonImages,
+          tmdbSeasonImages,
+          tvdbMetaRes.seriesImages,
+          tmdbSeriesImages,
+          anilistRes?.images
+        )
 
   if (anilistRes?.info) {
     meta.anilist = anilistRes.info
@@ -835,7 +1112,7 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
   }
 
   if (plan.isMovie) {
-    // Movies always emit ONLY episode "1"; ignore any TV-show extra episodes from ani.zip or Kitsu.
+    // Movies always emit ONLY episode "1".
     if (tmdbRes?.details) {
       mergeCoord(meta.episodesByKey, '1', {
         title: Object.keys(tmdbRes.titles).length > 0 ? tmdbRes.titles : undefined,
@@ -844,10 +1121,6 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
         overview: tmdbRes.details.overview ?? null,
         rating: tmdbRes.details.rating ?? null
       })
-    }
-    const anizipEp1 = anizipRes?.byKey.get('1')
-    if (anizipEp1) {
-      mergeCoord(meta.episodesByKey, '1', anizipEp1)
     }
     const kitsuEp1 = kitsuRes?.get('1')
     if (kitsuEp1) {
@@ -859,10 +1132,6 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
   // Merge episode metadata into coordinate maps (never overwriting higher-priority values)
   if (tvdbRes) {
     for (const [k, v] of tvdbRes) mergeCoord(meta.episodesByTvdbCoord, k, v)
-  }
-  if (anizipRes) {
-    for (const [k, v] of anizipRes.byTvdbCoord) mergeCoord(meta.episodesByTvdbCoord, k, v)
-    for (const [k, v] of anizipRes.byKey) mergeCoord(meta.episodesByKey, k, v)
   }
   if (tvmazeRes) {
     for (const [k, v] of tvmazeRes) mergeCoord(meta.episodesByTvdbCoord, k, v)
