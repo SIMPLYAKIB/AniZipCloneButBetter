@@ -142,7 +142,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         res,
         404,
         {
-          error: `No mapping found for ${matched.key}=${matched.value}`
+          error: 'Anime not found'
         },
         method === 'HEAD'
       )

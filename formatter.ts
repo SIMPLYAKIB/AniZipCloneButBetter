@@ -59,6 +59,12 @@ export interface AniListScheduleInfo {
   startDate: string | null
   averageScore: number | null
   description: string | null
+  bannerImage?: string | null
+  posterImage?: string | null
+  titles?: {
+    en?: string | null
+    ja?: string | null
+  }
 }
 
 export interface LiveMetadata {
@@ -87,7 +93,7 @@ export interface MetadataSourcePlan {
 
 export interface AniZipFormattedOutput {
   titles: Record<string, string>
-  episodes: Record<string, FormattedEpisode>
+  episodes: Record<string, FormattedEpisode> | null
   images: AnimeImage[]
   mappings: Record<string, unknown>
 }
@@ -623,12 +629,90 @@ function mergeEpisodeField<T>(...values: Array<T | null | undefined>): T | null 
  * - Field fallback priority: TVDB -> TMDB -> byKey (ani.zip / Kitsu).
  * - NO S1/S2 keys and NO unaired episodes.
  */
+function buildAniListFallbackOutput(
+  entry: MappingEntry,
+  metadata: LiveMetadata
+): AniZipFormattedOutput {
+  const anilist = metadata.anilist
+
+  const titles: Record<string, string> = {}
+  const enTitle = anilist?.titles?.en ?? metadata.titles.en
+  const jaTitle = anilist?.titles?.ja ?? metadata.titles.ja
+  if (typeof enTitle === 'string' && enTitle.trim().length > 0) titles.en = enTitle.trim()
+  if (typeof jaTitle === 'string' && jaTitle.trim().length > 0) titles.ja = jaTitle.trim()
+
+  const bannerUrl =
+    anilist?.bannerImage ??
+    metadata.images.find(img => img?.coverType === 'Banner' && img?.url)?.url ??
+    null
+  const posterUrl =
+    anilist?.posterImage ??
+    metadata.images.find(img => img?.coverType === 'Poster' && img?.url)?.url ??
+    null
+
+  const images: AnimeImage[] = []
+  if (bannerUrl) images.push({ coverType: 'Banner', url: bannerUrl })
+  if (posterUrl) images.push({ coverType: 'Poster', url: posterUrl })
+
+  let episodeCount = 0
+  if (anilist) {
+    if (anilist.status === 'NOT_YET_RELEASED') {
+      episodeCount = 0
+    } else if (
+      anilist.status === 'RELEASING' &&
+      typeof anilist.nextAiringEpisode === 'number' &&
+      anilist.nextAiringEpisode > 0
+    ) {
+      episodeCount = Math.max(0, anilist.nextAiringEpisode - 1)
+    } else if (typeof anilist.episodes === 'number' && anilist.episodes > 0) {
+      episodeCount = Math.min(anilist.episodes, 5000)
+    }
+  }
+
+  let episodes: Record<string, FormattedEpisode> | null = null
+  if (episodeCount > 0) {
+    episodes = {}
+    for (let epNum = 1; epNum <= episodeCount; epNum++) {
+      const key = String(epNum)
+      episodes[key] = {
+        TvdbSeason: null,
+        TvdbEpisode: null,
+        TmdbSeason: null,
+        TmdbEpisode: null,
+        AbsoluteEpisode: epNum,
+        Title: { en: `Episode ${epNum}` },
+        AirDate: null,
+        Runtime: null,
+        Overview: null,
+        Image: bannerUrl,
+        Episode: key,
+        AnidbEid: null,
+        Rating: null
+      }
+    }
+  }
+
+  return {
+    titles,
+    episodes,
+    images,
+    mappings: buildMappingsObject(entry)
+  }
+}
+
 export function formatAniZipEntry(
   entry: MappingEntry,
   metadata: LiveMetadata = createEmptyMetadata(),
   nowMs: number = Date.now()
 ): AniZipFormattedOutput {
   const isMovie = normalizeTypeForOutput(entry.Type) === 'MOVIE'
+  const hasTvdbId = typeof entry.Tvdb_Id === 'number' && entry.Tvdb_Id > 0
+  const hasTmdbId = typeof entry.Tmdb_Id === 'number' && entry.Tmdb_Id > 0
+
+  if (!isMovie && !hasTvdbId && !hasTmdbId && metadata.anilist) {
+    return buildAniListFallbackOutput(entry, metadata)
+  }
+
   const mappedSkeletons = buildEpisodeSkeletons(entry, metadata)
 
   let skeletons: EpisodeSkeleton[]
@@ -751,7 +835,7 @@ export function formatAniZipEntry(
 
   return {
     titles: cleanTitles(metadata.titles),
-    episodes,
+    episodes: Object.keys(episodes).length > 0 ? episodes : null,
     images,
     mappings: buildMappingsObject(entry)
   }

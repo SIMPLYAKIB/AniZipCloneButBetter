@@ -118,11 +118,18 @@ async function fetchAniListMetadata(anilistId: number): Promise<{
   if (media.title?.native) titles.ja = media.title.native
   if (media.title?.english) titles.en = media.title.english
 
+  const bannerImage = typeof media.bannerImage === 'string' && media.bannerImage.trim()
+    ? media.bannerImage.trim()
+    : null
+  const posterImage =
+    typeof (media.coverImage?.extraLarge || media.coverImage?.large) === 'string' &&
+    String(media.coverImage?.extraLarge || media.coverImage?.large).trim()
+      ? String(media.coverImage.extraLarge || media.coverImage.large).trim()
+      : null
+
   const images: AnimeImage[] = []
-  if (media.bannerImage) images.push({ coverType: 'Banner', url: media.bannerImage })
-  if (media.coverImage?.extraLarge || media.coverImage?.large) {
-    images.push({ coverType: 'Poster', url: media.coverImage.extraLarge || media.coverImage.large })
-  }
+  if (bannerImage) images.push({ coverType: 'Banner', url: bannerImage })
+  if (posterImage) images.push({ coverType: 'Poster', url: posterImage })
 
   return {
     titles,
@@ -134,7 +141,13 @@ async function fetchAniListMetadata(anilistId: number): Promise<{
       duration: typeof media.duration === 'number' ? media.duration : null,
       startDate: formatAniListDate(media.startDate),
       averageScore: typeof media.averageScore === 'number' ? media.averageScore : null,
-      description: stripHtml(media.description)
+      description: stripHtml(media.description),
+      bannerImage,
+      posterImage,
+      titles: {
+        en: typeof media.title?.english === 'string' && media.title.english.trim() ? media.title.english.trim() : null,
+        ja: typeof media.title?.native === 'string' && media.title.native.trim() ? media.title.native.trim() : null
+      }
     }
   }
 }
@@ -727,6 +740,19 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
   const fetchTmdbUpfront = canUseTmdb && (plan.useTmdb || !hasTvdbKey)
 
   const needSeparateOffsetFetch = checkTmdbOffsets && !fetchTmdbUpfront
+
+  const isAniListOnlyFallback =
+    !plan.isMovie && !plan.useTvdb && !plan.useTmdb && Boolean(entry.Anilist_Id)
+
+  if (isAniListOnlyFallback) {
+    const anilistRes = await fetchAniListMetadata(entry.Anilist_Id!)
+    if (anilistRes) {
+      meta.titles = anilistRes.titles
+      meta.images = anilistRes.images
+      meta.anilist = anilistRes.info
+    }
+    return meta
+  }
 
   let [anilistRes, anizipRes, tvdbRes, tmdbRes, kitsuRes, tmdbStartsRes] = await Promise.all([
     entry.Anilist_Id ? fetchAniListMetadata(entry.Anilist_Id) : Promise.resolve(null),
