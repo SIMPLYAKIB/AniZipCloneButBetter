@@ -17,7 +17,11 @@
  *    - If the entry's AniList ID exists in `sub.json` and has a future episode airing
  *      within the next 24 hours, caches for the exact remaining time until that first
  *      future episode (past episodes are ignored).
+ *    - Stores compressed gzip Buffers only (default limit: 512 MB via CACHE_MAX_MB,
+ *      default level: 6 via CACHE_GZIP_LEVEL) with expired-entry pruning and LRU eviction.
  */
+
+import { gunzipSync, gzipSync } from 'node:zlib'
 
 export const MAPPINGS_SOURCE_URL =
   'https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/refs/heads/main/data/mappings.json'
@@ -27,6 +31,44 @@ export const SUB_SCHEDULE_URL =
 
 export const CACHE_TTL_MS = 1 * 24 * 60 * 60 * 1000 // 1 day
 export const SUB_CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes
+export const DEFAULT_CACHE_MAX_MB = 512
+export const DEFAULT_GZIP_LEVEL = 6
+
+export function resolveCacheMaxBytes(rawMb?: string | number | null): number {
+  const parsed =
+    rawMb === null || rawMb === undefined || String(rawMb).trim() === ''
+      ? DEFAULT_CACHE_MAX_MB
+      : Number(rawMb)
+  const mb = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CACHE_MAX_MB
+  return Math.floor(mb * 1024 * 1024)
+}
+
+export function resolveGzipLevel(rawLevel?: string | number | null): number {
+  const parsed =
+    rawLevel === null || rawLevel === undefined || String(rawLevel).trim() === ''
+      ? DEFAULT_GZIP_LEVEL
+      : Number(rawLevel)
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 9) {
+    return DEFAULT_GZIP_LEVEL
+  }
+  return parsed
+}
+
+export const CACHE_MAX_BYTES = resolveCacheMaxBytes(process.env.CACHE_MAX_MB)
+export const CACHE_GZIP_LEVEL = resolveGzipLevel(process.env.CACHE_GZIP_LEVEL)
+export const RESPONSE_GZIP_LEVEL = resolveGzipLevel(process.env.RESPONSE_GZIP_LEVEL)
+
+export function gzipBuffer(input: Buffer | string, level = DEFAULT_GZIP_LEVEL): Buffer {
+  return gzipSync(input, { level: resolveGzipLevel(level) })
+}
+
+export function gzipBufferBest(input: Buffer | string): Buffer {
+  return gzipBuffer(input, CACHE_GZIP_LEVEL)
+}
+
+export function gunzipToBuffer(gzipped: Buffer): Buffer {
+  return gunzipSync(gzipped)
+}
 
 export interface SeasonRange {
   season: number
@@ -803,27 +845,29 @@ export function createSubScheduleCache(options: SubScheduleCacheOptions = {}) {
 }
 
 /* ========================================================================== *
- *  EPISODE RESPONSE CACHE (allowlisted 18 ID fields ONLY, no raw URLs)
+ *  EPISODE RESPONSE CACHE (level-9 gzip, 512 MB default limit, 18 ID keys)
  * ========================================================================== */
 
-export interface CachedEpisodeRecord<T = unknown> {
-  episodes: T
+export interface CachedEpisodeRecord {
+  gzipBuffer: Buffer
+  byteLength: number
+  keys: string[]
   cachedAt: number
   expiresAt: number
   ttlMs: number
   nextAiringAt: number | null
 }
 
-export interface EpisodeCacheStore<T = unknown> {
-  get(key: string): CachedEpisodeRecord<T> | undefined
-  set(key: string, record: CachedEpisodeRecord<T>): void
+export interface EpisodeCacheStore {
+  get(key: string): CachedEpisodeRecord | undefined
+  set(key: string, record: CachedEpisodeRecord): void
   delete(key: string): void
   keys(): string[]
   clear(): void
 }
 
-function createMemoryEpisodeStore<T>(): EpisodeCacheStore<T> {
-  const map = new Map<string, CachedEpisodeRecord<T>>()
+function createMemoryEpisodeStore(): EpisodeCacheStore {
+  const map = new Map<string, CachedEpisodeRecord>()
   return {
     get: key => map.get(key),
     set: (key, record) => {
@@ -839,10 +883,20 @@ function createMemoryEpisodeStore<T>(): EpisodeCacheStore<T> {
   }
 }
 
-export interface EpisodeCacheOptions<T = unknown> {
+export interface EpisodeCacheOptions {
   defaultTtlMs?: number
+  maxBytes?: number
+  gzipLevel?: number
   now?: () => number
-  store?: EpisodeCacheStore<T>
+  store?: EpisodeCacheStore
+}
+
+export interface EpisodeCacheStats {
+  usedBytes: number
+  maxBytes: number
+  maxMb: number
+  entryCount: number
+  keyCount: number
 }
 
 function isUrlLike(value: string): boolean {
@@ -886,28 +940,136 @@ export function extractAllowedEpisodeCacheKeys(entry: MappingEntry): string[] {
   return keys
 }
 
-function cloneValue<T>(value: T): T {
-  return structuredClone(value)
+function compressValueToGzip(value: unknown, level: number): Buffer {
+  const raw = Buffer.from(JSON.stringify(value), 'utf8')
+  return gzipBuffer(raw, level)
 }
 
-export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions<T> = {}) {
-  const defaultTtlMs = options.defaultTtlMs ?? CACHE_TTL_MS
-  const now = options.now ?? (() => Date.now())
-  let store: EpisodeCacheStore<T> = options.store ?? createMemoryEpisodeStore<T>()
+function decompressGzipToValue<T>(gzipBuffer: Buffer): T {
+  const raw = gunzipToBuffer(gzipBuffer)
+  return JSON.parse(raw.toString('utf8')) as T
+}
 
-  function setStore(nextStore: EpisodeCacheStore<T>): void {
+export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {}) {
+  const defaultTtlMs = options.defaultTtlMs ?? CACHE_TTL_MS
+  const gzipLevel = resolveGzipLevel(options.gzipLevel ?? CACHE_GZIP_LEVEL)
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : CACHE_MAX_BYTES
+  const now = options.now ?? (() => Date.now())
+  let store: EpisodeCacheStore = options.store ?? createMemoryEpisodeStore()
+
+  // Ordered Set of unique stored records (oldest / LRU at the front, newest at the back)
+  const records = new Set<CachedEpisodeRecord>()
+  let usedBytes = 0
+
+  function removeRecord(record: CachedEpisodeRecord): void {
+    if (!records.delete(record)) return
+    usedBytes = Math.max(0, usedBytes - record.byteLength)
+    for (const key of record.keys) {
+      if (store.get(key) === record) {
+        store.delete(key)
+      }
+    }
+  }
+
+  function touchRecord(record: CachedEpisodeRecord): void {
+    if (!records.has(record)) return
+    records.delete(record)
+    records.add(record)
+  }
+
+  function pruneExpired(currentNow: number): void {
+    for (const record of [...records]) {
+      if (currentNow >= record.expiresAt) {
+        removeRecord(record)
+      }
+    }
+  }
+
+  function ensureCapacity(incomingBytes: number, currentNow: number): boolean {
+    if (incomingBytes > maxBytes) return false
+    if (usedBytes + incomingBytes > maxBytes) {
+      pruneExpired(currentNow)
+    }
+    while (usedBytes + incomingBytes > maxBytes && records.size > 0) {
+      const oldest = records.values().next().value as CachedEpisodeRecord | undefined
+      if (!oldest) break
+      removeRecord(oldest)
+    }
+    return usedBytes + incomingBytes <= maxBytes
+  }
+
+  function storeRecord(
+    keys: string[],
+    gzipBuffer: Buffer,
+    ttlMs: number,
+    nextAiringAt: number | null
+  ): string[] {
+    const currentNow = now()
+    if (keys.length === 0 || !Number.isFinite(ttlMs) || ttlMs <= 0) return []
+
+    // Detach any old records referenced by these keys before counting space
+    const oldRecords = new Set<CachedEpisodeRecord>()
+    for (const key of keys) {
+      const existing = store.get(key)
+      if (existing) oldRecords.add(existing)
+    }
+    for (const old of oldRecords) {
+      removeRecord(old)
+    }
+
+    const byteLength = gzipBuffer.byteLength
+    if (!ensureCapacity(byteLength, currentNow)) {
+      return []
+    }
+
+    const record: CachedEpisodeRecord = {
+      gzipBuffer,
+      byteLength,
+      keys: [...keys],
+      cachedAt: currentNow,
+      expiresAt: currentNow + ttlMs,
+      ttlMs,
+      nextAiringAt
+    }
+
+    records.add(record)
+    usedBytes += byteLength
+    for (const key of keys) {
+      store.set(key, record)
+    }
+    return keys
+  }
+
+  function setStore(nextStore: EpisodeCacheStore): void {
     store = nextStore
+    records.clear()
+    usedBytes = 0
   }
 
   function clear(): void {
     store.clear()
+    records.clear()
+    usedBytes = 0
   }
 
   function listKeys(): string[] {
     return store.keys()
   }
 
-  function getCachedRecord(fieldName: string, rawValue: unknown): CachedEpisodeRecord<T> | null {
+  function getStats(): EpisodeCacheStats {
+    return {
+      usedBytes,
+      maxBytes,
+      maxMb: Number((maxBytes / (1024 * 1024)).toFixed(2)),
+      entryCount: records.size,
+      keyCount: store.keys().length
+    }
+  }
+
+  function getCachedRecord(fieldName: string, rawValue: unknown): CachedEpisodeRecord | null {
     const key = buildEpisodeCacheKey(fieldName, rawValue)
     if (!key) return null
 
@@ -915,15 +1077,16 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions<T> 
     if (!record) return null
 
     if (now() >= record.expiresAt) {
-      store.delete(key)
+      removeRecord(record)
       return null
     }
+    touchRecord(record)
     return record
   }
 
   function getCachedEpisodes(fieldName: string, rawValue: unknown): T | null {
     const record = getCachedRecord(fieldName, rawValue)
-    return record ? cloneValue(record.episodes) : null
+    return record ? decompressGzipToValue<T>(record.gzipBuffer) : null
   }
 
   function setCachedEpisodes(
@@ -937,19 +1100,11 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions<T> 
     if (!key) return false
     if (!Number.isFinite(ttlMs) || ttlMs <= 0) return false
 
-    const cachedAt = now()
-    const record: CachedEpisodeRecord<T> = {
-      episodes: cloneValue(episodes),
-      cachedAt,
-      expiresAt: cachedAt + ttlMs,
-      ttlMs,
-      nextAiringAt
-    }
-    store.set(key, record)
-    return true
+    const compressed = compressValueToGzip(episodes, gzipLevel)
+    return storeRecord([key], compressed, ttlMs, nextAiringAt).length > 0
   }
 
-  function getCachedEpisodesForEntry(entry: MappingEntry): T | null {
+  function getCachedRecordForEntry(entry: MappingEntry): CachedEpisodeRecord | null {
     const keys = extractAllowedEpisodeCacheKeys(entry)
     const currentNow = now()
 
@@ -957,13 +1112,31 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions<T> 
       const record = store.get(key)
       if (!record) continue
       if (currentNow >= record.expiresAt) {
-        store.delete(key)
+        removeRecord(record)
         continue
       }
-      return cloneValue(record.episodes)
+      touchRecord(record)
+      return record
     }
 
     return null
+  }
+
+  function getCachedEpisodesForEntry(entry: MappingEntry): T | null {
+    const record = getCachedRecordForEntry(entry)
+    return record ? decompressGzipToValue<T>(record.gzipBuffer) : null
+  }
+
+  function setCachedRecordForEntry(
+    entry: MappingEntry,
+    episodes: T,
+    ttlMs = defaultTtlMs,
+    nextAiringAt: number | null = null
+  ): { gzipBuffer: Buffer; storedKeys: string[] } {
+    const compressed = compressValueToGzip(episodes, gzipLevel)
+    const keys = extractAllowedEpisodeCacheKeys(entry)
+    const storedKeys = storeRecord(keys, compressed, ttlMs, nextAiringAt)
+    return { gzipBuffer: compressed, storedKeys }
   }
 
   function setCachedEpisodesForEntry(
@@ -972,40 +1145,29 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions<T> 
     ttlMs = defaultTtlMs,
     nextAiringAt: number | null = null
   ): string[] {
-    const keys = extractAllowedEpisodeCacheKeys(entry)
-    if (keys.length === 0) return []
-    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return []
-
-    const cachedAt = now()
-    const record: CachedEpisodeRecord<T> = {
-      episodes: cloneValue(episodes),
-      cachedAt,
-      expiresAt: cachedAt + ttlMs,
-      ttlMs,
-      nextAiringAt
-    }
-
-    for (const key of keys) {
-      store.set(key, record)
-    }
-    return keys
+    return setCachedRecordForEntry(entry, episodes, ttlMs, nextAiringAt).storedKeys
   }
 
   return {
     defaultTtlMs,
+    maxBytes,
+    gzipLevel,
     setStore,
     clear,
     listKeys,
+    getStats,
     getCachedRecord,
     getCachedEpisodes,
     setCachedEpisodes,
+    getCachedRecordForEntry,
     getCachedEpisodesForEntry,
+    setCachedRecordForEntry,
     setCachedEpisodesForEntry
   }
 }
 
 /* ========================================================================== *
- *  DEFAULT GLOBAL INSTANCES USED BY server.ts
+ *  DEFAULT GLOBAL INSTANCES
  * ========================================================================== */
 
 export const mappingsCache = createMappingsCache({
@@ -1019,7 +1181,9 @@ export const subScheduleCache = createSubScheduleCache({
 })
 
 export const episodeCache = createEpisodeCache({
-  defaultTtlMs: CACHE_TTL_MS
+  defaultTtlMs: CACHE_TTL_MS,
+  maxBytes: CACHE_MAX_BYTES,
+  gzipLevel: CACHE_GZIP_LEVEL
 })
 
 export function setCacheStore(store: CacheStore): void {

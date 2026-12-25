@@ -6,9 +6,14 @@
 
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import {
+  CACHE_GZIP_LEVEL,
+  CACHE_MAX_BYTES,
+  RESPONSE_GZIP_LEVEL,
   SUPPORTED_QUERY_PARAMS,
   computeEpisodeCacheTtlDetails,
   episodeCache,
+  gunzipToBuffer,
+  gzipBuffer,
   lookupMappings,
   mappingsCache,
   subScheduleCache,
@@ -26,20 +31,80 @@ const NO_CACHE_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type',
   'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
   Pragma: 'no-cache',
-  Expires: '0'
+  Expires: '0',
+  Vary: 'Accept-Encoding'
 } as const
 
-function sendJson(res: ServerResponse, status: number, payload: unknown, headOnly = false): void {
-  const body = JSON.stringify(payload)
-  res.writeHead(status, {
-    ...NO_CACHE_HEADERS,
-    'Content-Length': Buffer.byteLength(body)
+function acceptsGzip(req: IncomingMessage): boolean {
+  const header = req.headers['accept-encoding']
+  if (!header || typeof header !== 'string') return false
+  return header.split(',').some(part => {
+    const [encoding, ...params] = part.trim().toLowerCase().split(';')
+    if (encoding !== 'gzip') return false
+    const qParam = params.find(p => p.trim().startsWith('q='))
+    if (!qParam) return true
+    const q = Number(qParam.trim().slice(2))
+    return Number.isFinite(q) && q > 0
   })
+}
+
+function sendBuffer(
+  res: ServerResponse,
+  status: number,
+  body: Buffer,
+  isGzip: boolean,
+  headOnly = false
+): void {
+  const headers: Record<string, string | number> = {
+    ...NO_CACHE_HEADERS,
+    'Content-Length': body.byteLength
+  }
+  if (isGzip) {
+    headers['Content-Encoding'] = 'gzip'
+  }
+  res.writeHead(status, headers)
   if (headOnly) {
     res.end()
     return
   }
   res.end(body)
+}
+
+function sendGzippedBuffer(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  cachedGzipBuffer: Buffer,
+  headOnly = false
+): void {
+  if (acceptsGzip(req)) {
+    if (CACHE_GZIP_LEVEL === RESPONSE_GZIP_LEVEL) {
+      sendBuffer(res, status, cachedGzipBuffer, true, headOnly)
+      return
+    }
+    const raw = gunzipToBuffer(cachedGzipBuffer)
+    const responseGz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
+    sendBuffer(res, status, responseGz, true, headOnly)
+    return
+  }
+  const raw = gunzipToBuffer(cachedGzipBuffer)
+  sendBuffer(res, status, raw, false, headOnly)
+}
+
+function sendJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  headOnly = false
+): void {
+  const raw = Buffer.from(JSON.stringify(payload), 'utf8')
+  if (acceptsGzip(req)) {
+    const gz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
+    sendBuffer(res, status, gz, true, headOnly)
+    return
+  }
+  sendBuffer(res, status, raw, false, headOnly)
 }
 
 function findQueryParam(
@@ -56,10 +121,10 @@ function findQueryParam(
   return null
 }
 
-async function formatEntryWithCache(entry: MappingEntry): Promise<AniZipFormattedOutput> {
-  const cached = episodeCache.getCachedEpisodesForEntry(entry)
+async function resolveEntryGzip(entry: MappingEntry): Promise<Buffer> {
+  const cached = episodeCache.getCachedRecordForEntry(entry)
   if (cached) {
-    return cached as AniZipFormattedOutput
+    return cached.gzipBuffer
   }
 
   const metadata = await fetchLiveMetadata(entry)
@@ -75,9 +140,13 @@ async function formatEntryWithCache(entry: MappingEntry): Promise<AniZipFormatte
     subSnapshot,
     Date.now()
   )
-  episodeCache.setCachedEpisodesForEntry(entry, formatted, ttlMs, nextAiringAt)
+  const { gzipBuffer } = episodeCache.setCachedRecordForEntry(entry, formatted, ttlMs, nextAiringAt)
+  return gzipBuffer
+}
 
-  return formatted
+async function resolveEntryObject(entry: MappingEntry): Promise<AniZipFormattedOutput> {
+  const gz = await resolveEntryGzip(entry)
+  return JSON.parse(gunzipToBuffer(gz).toString('utf8')) as AniZipFormattedOutput
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -87,6 +156,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   if (pathname !== '/mappings') {
     sendJson(
+      req,
       res,
       404,
       {
@@ -105,7 +175,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (method !== 'GET' && method !== 'HEAD') {
-    sendJson(res, 405, { error: 'Method not allowed' })
+    sendJson(req, res, 405, { error: 'Method not allowed' })
     return
   }
 
@@ -123,6 +193,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   const matched = findQueryParam(requestUrl.searchParams, queryParamToField)
   if (!matched) {
     sendJson(
+      req,
       res,
       400,
       {
@@ -139,6 +210,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const result = await lookupMappings(matched.key, matched.value)
     if (!result.data) {
       sendJson(
+        req,
         res,
         404,
         {
@@ -150,8 +222,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     if (!result.isMulti) {
-      const formatted = await formatEntryWithCache(result.data as MappingEntry)
-      sendJson(res, 200, formatted, method === 'HEAD')
+      const gzipBuffer = await resolveEntryGzip(result.data as MappingEntry)
+      sendGzippedBuffer(req, res, 200, gzipBuffer, method === 'HEAD')
       return
     }
 
@@ -159,7 +231,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const pairs = await Promise.all(
       Object.entries(rawMap).map(async ([id, entry]) => {
         if (!entry) return [id, null] as const
-        return [id, await formatEntryWithCache(entry)] as const
+        return [id, await resolveEntryObject(entry)] as const
       })
     )
     const formattedMap: Record<string, AniZipFormattedOutput | null> = {}
@@ -167,10 +239,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       formattedMap[id] = value
     }
 
-    sendJson(res, 200, formattedMap, method === 'HEAD')
+    sendJson(req, res, 200, formattedMap, method === 'HEAD')
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Internal server error'
-    sendJson(res, 502, { error: message }, method === 'HEAD')
+    sendJson(req, res, 502, { error: message }, method === 'HEAD')
   }
 }
 
@@ -178,7 +250,7 @@ const server = http.createServer((req, res) => {
   handleRequest(req, res).catch(err => {
     console.error('[server] Unhandled request error:', err)
     if (!res.headersSent) {
-      sendJson(res, 500, { error: 'Internal server error' })
+      sendJson(req, res, 500, { error: 'Internal server error' })
     } else {
       res.end()
     }
@@ -186,7 +258,10 @@ const server = http.createServer((req, res) => {
 })
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`anime-mappings-api /mappings server listening on http://localhost:${PORT}`)
+  const maxMb = Number((CACHE_MAX_BYTES / (1024 * 1024)).toFixed(2))
+  console.log(
+    `anime-mappings-api /mappings server listening on http://localhost:${PORT} (episode cache limit: ${maxMb} MB, cache gzip: ${CACHE_GZIP_LEVEL}, response gzip: ${RESPONSE_GZIP_LEVEL})`
+  )
   // Warm up both the mappings dataset cache and the 30-min sub.json schedule cache on boot
   Promise.all([
     mappingsCache

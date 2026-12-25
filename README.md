@@ -134,12 +134,14 @@ All caching is handled inside `cache.ts` through replaceable store adapters (`Ca
    - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes**, indexed by AniList `id`.
 3. **Episode cache (`episodeCache`)**
    - Caches formatted responses for **1 day** by default so repeated lookups skip external metadata calls.
-   - Shares the same cached entry across all allowlisted tracker IDs belonging to the same anime (for example, a lookup by `anilist=21` serves instant cache hits for `mal=21` and `anidb=69`).
+   - Stores each cached entry compressed with **gzip** in memory (default level **6**, configurable `0–9` with `CACHE_GZIP_LEVEL`) to keep RAM usage low and serves the pre-compressed buffer directly when `CACHE_GZIP_LEVEL` matches `RESPONSE_GZIP_LEVEL`.
+   - Uses a default memory limit of **512 MB** (configurable with the `CACHE_MAX_MB` environment variable). When the limit is reached, expired entries are pruned first and then least-recently-used entries are evicted automatically.
+   - Shares the same compressed entry across all allowlisted tracker IDs belonging to the same anime (for example, a lookup by `anilist=21` serves instant cache hits for `mal=21` and `anidb=69`), counting its size only once.
    - When the anime's AniList ID appears in `sub.json`, past episodes are ignored and the first future episode is checked; if it airs in less than 24 hours, the response is cached for that exact remaining time.
    - Raw request URLs are never used as cache keys.
    - Cache keys are restricted to these 18 tracker ID fields:
      `anilist_id`, `myanimelist_id`, `anidb_id`, `kitsu_id`, `simkl_id`, `animeplanet_id`, `anisearch_id`, `livechart_id`, `animenewsnetwork_id`, `animecountdown_id`, `annict_id`, `shoboi_id`, `notify_id`, `hikka_id`, `kaize_id`, `nautiljon_id`, `silveryasha_id`, `otakotaku_id`.
-- Every HTTP response sends `Cache-Control: no-store` so clients respect the server's cache expiry.
+- HTTP responses are compressed with **gzip** (default level **6**, configurable `0–9` with `RESPONSE_GZIP_LEVEL`) when the client sends `Accept-Encoding: gzip` (`Content-Encoding: gzip`, `Vary: Accept-Encoding`) to reduce bandwidth usage, and send `Cache-Control: no-store` so clients respect the server's cache expiry.
 
 ---
 
@@ -166,7 +168,7 @@ npm run build   # compile TypeScript to dist/
 npm start       # run compiled dist/server.js
 ```
 
-Optional environment variables (`PORT`, `MAPPINGS_URL`, `SUB_SCHEDULE_URL`, `TVDB_API_KEY`, `TMDB_API_KEY`) are documented in `.env.example`.
+Optional environment variables (`PORT`, `CACHE_MAX_MB`, `CACHE_GZIP_LEVEL`, `RESPONSE_GZIP_LEVEL`, `MAPPINGS_URL`, `SUB_SCHEDULE_URL`, `TVDB_API_KEY`, `TMDB_API_KEY`) are documented in `.env.example`.
 
 ---
 
