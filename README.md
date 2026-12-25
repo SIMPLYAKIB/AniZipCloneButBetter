@@ -20,14 +20,16 @@ No local `data/` folder is used. Everything is fetched remotely and cached in me
 
 ## Response Format
 
-- Returns **only** the episode map directly (`{ "1": { ... }, "2": { ... } }`) — no wrapper object (`titles`, `episodes`, `episodeCount`, `specialCount`, `images`, `mappings`).
-- Every episode (for both TV shows and movies) contains the exact same 13 PascalCase fields in this order (unavailable fields stay `null`):
+Returns a JSON object with four top-level fields in this order: `titles`, `episodes`, `images`, and `mappings`.
+
+- **`titles`**: Localized show/movie titles (removes any `null` or empty language keys).
+- **`episodes`**: Sequential episode map (`{ "1": { ... }, "2": { ... } }`). Every episode (for both TV shows and movies) contains the exact same 13 PascalCase fields in this order (unavailable fields stay `null`):
   - `TvdbSeason`
   - `TvdbEpisode`
   - `TmdbSeason`
   - `TmdbEpisode`
   - `AbsoluteEpisode`
-  - `Title`
+  - `Title` (localized language strings, no `null`/empty keys)
   - `AirDate`
   - `Runtime`
   - `Overview`
@@ -35,33 +37,77 @@ No local `data/` folder is used. Everything is fetched remotely and cached in me
   - `Episode`
   - `AnidbEid`
   - `Rating`
-- `Title` contains localized language names and removes any `null` or empty language keys.
-- **Movies** always return only episode `"1"` with the movie's title, air date, runtime, overview, image, and rating.
+- **`images`**: Array of artwork objects (`{ "coverType": "...", "url": "..." }`).
+- **`mappings`**: All tracker IDs from `SIMPLYAKIB/Mappings` (never the internal row `id`), plus any future IDs added before `Tvdb_Season`, with **`type` placed last**.
+- **Movies** always return only episode `"1"` inside `episodes` with the movie's title, air date, runtime, overview, image, and rating.
 - No `S1`/`S2` keys and no unaired/future episodes are included.
 - Shows with continuous TMDB episode numbering across seasons (for example, One Piece Season 2 starting at episode `62`) keep the real TMDB episode number (`62`, `63`, ...) instead of resetting to `1`.
 - `AbsoluteEpisode` counts main episodes (`1, 2, 3, ...`) and skips Season 0 specials — except when the anime itself has `Type: "Special"`, in which case all of its episodes are counted sequentially.
 
-### Example Episode Response
+### Example Response
 
 ```json
 {
-  "1": {
-    "TvdbSeason": 1,
-    "TvdbEpisode": 1,
-    "TmdbSeason": 1,
-    "TmdbEpisode": 1,
-    "AbsoluteEpisode": 1,
-    "Title": {
-      "en": "Chi Awakens",
-      "ja": "ちぃ 目覚める"
+  "titles": {
+    "x-jat": "Chobits",
+    "ja": "ちょびっツ",
+    "en": "Chobits"
+  },
+  "episodes": {
+    "1": {
+      "TvdbSeason": 1,
+      "TvdbEpisode": 1,
+      "TmdbSeason": 1,
+      "TmdbEpisode": 1,
+      "AbsoluteEpisode": 1,
+      "Title": {
+        "en": "Chi Awakens",
+        "ja": "ちぃ 目覚める"
+      },
+      "AirDate": "2002-04-02",
+      "Runtime": 30,
+      "Overview": "Hideki has moved to the city from the country...",
+      "Image": "https://artworks.thetvdb.com/banners/episodes/72070/71885.jpg",
+      "Episode": "1",
+      "AnidbEid": 34,
+      "Rating": "7.50"
+    }
+  },
+  "images": [
+    {
+      "coverType": "Banner",
+      "url": "https://artworks.thetvdb.com/banners/graphical/72070-g.jpg"
     },
-    "AirDate": "2002-04-02",
-    "Runtime": 30,
-    "Overview": "Hideki has moved to the city from the country...",
-    "Image": "https://artworks.thetvdb.com/banners/episodes/72070/71885.jpg",
-    "Episode": "1",
-    "AnidbEid": 34,
-    "Rating": "7.50"
+    {
+      "coverType": "Poster",
+      "url": "https://artworks.thetvdb.com/banners/v4/series/72070/posters/62fdc8c32ca03.jpg"
+    }
+  ],
+  "mappings": {
+    "animeplanet_id": "chobits",
+    "kitsu_id": 40,
+    "mal_id": 59,
+    "anilist_id": 59,
+    "anisearch_id": 1526,
+    "anidb_id": 12,
+    "livechart_id": 3672,
+    "thetvdb_id": 72070,
+    "imdb_id": "tt0326672",
+    "themoviedb_id": "37527",
+    "simkl_id": 39931,
+    "animenewsnetwork_id": 357,
+    "animecountdown_id": 39931,
+    "annict_id": null,
+    "trakt_id": null,
+    "shoboi_id": null,
+    "notify_id": null,
+    "hikka_id": null,
+    "kaize_id": null,
+    "nautiljon_id": null,
+    "silveryasha_id": null,
+    "otakotaku_id": null,
+    "letterboxd_id": null,
+    "type": "Tv Show"
   }
 }
 ```
@@ -81,12 +127,13 @@ All cache logic lives inside `anime-mappings-api/cache.ts` behind replaceable st
 
 1. **Mappings cache (`mappingsCache`)**
    - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day**.
-   - **Auto-detects all ID fields** in exact order up to right before `Tvdb_Season`, so newly added IDs are picked up automatically (including all 24 current IDs: `Id`, `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`).
+   - **Auto-detects all tracker ID fields** in exact order up to right before `Tvdb_Season` (excluding internal row `Id`), so newly added IDs are picked up automatically (all 23 current tracker IDs: `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`).
    - Replaces the entire cache atomically when empty, expired after 1 day, or when a requested ID or parameter is not found.
 2. **Sub schedule cache (`subScheduleCache`)**
    - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes**, indexed by AniList `id`.
 3. **Episode cache (`episodeCache`)**
-   - Caches formatted episode maps for **1 day** by default so repeated lookups avoid calling TVDB or TMDB.
+   - Caches formatted responses for **1 day** by default so repeated lookups avoid calling TVDB or TMDB.
+   - Shares the same cached record across all allowlisted tracker IDs of the same anime (for example, requesting `?anilist=21` also gives an instant cache hit for `?mal=21` and `?anidb=69`).
    - If the anime's AniList ID is found in `sub.json`, ignores past episodes, picks the **first future** episode, and if the remaining time is **less than 24 hours** (for example `7h 30m`), caches for that exact remaining time instead of 24 hours.
    - **No raw URL caching** — full request URLs are never saved as cache keys.
    - **Strict 18-field allowlist** — only these ID fields may be saved as episode cache keys (no extra fields saved):
@@ -127,7 +174,7 @@ npx tsx --test anime-mappings-api/cache.test.ts anime-mappings-api/formatter.tes
 
 ## API Usage
 
-Only `GET /mappings` is exposed. All other routes (including `/` and `/api/*`) return `404`. Comma-separated multi-ID lookups are also supported (for example `/mappings?anilist=1,59`).
+Only `GET /mappings` is exposed. All other routes (including `/` and `/api/*`) return `404`. `?id=...` is **not** allowed (it is not a tracker ID). Comma-separated multi-ID lookups are also supported (for example `/mappings?anilist=1,59`).
 
 ```text
 GET /mappings?anilist=1
@@ -155,7 +202,6 @@ GET /mappings?nautiljon=...
 GET /mappings?silveryasha=2652
 GET /mappings?otakotaku=1149
 GET /mappings?letterboxd=...
-GET /mappings?id=1
 ```
 
 ---

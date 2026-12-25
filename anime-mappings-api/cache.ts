@@ -35,7 +35,7 @@ export interface SeasonRange {
 }
 
 export interface MappingEntry {
-  Id: number | null
+  Id?: number | null
   Anilist_Id: number | null
   MyAnimeList_Id: number | null
   AniDb_Id: number | null
@@ -70,7 +70,6 @@ export interface MappingEntry {
  * live auto-detection sees a dataset object.
  */
 export const DEFAULT_ID_FIELDS = [
-  'Id',
   'Anilist_Id',
   'MyAnimeList_Id',
   'AniDb_Id',
@@ -98,7 +97,7 @@ export const DEFAULT_ID_FIELDS = [
 
 export type MappingIdField = string
 
-const NON_ID_FIELDS = new Set(['type', 'tvdb_season', 'tmdb_season', 'lastupdated'])
+const NON_ID_FIELDS = new Set(['id', 'type', 'tvdb_season', 'tmdb_season', 'lastupdated'])
 
 /**
  * Strict allowlist of the ONLY 18 ID fields allowed to be saved in the episode cache.
@@ -499,6 +498,13 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
 
   async function lookupMappings(paramName: string, rawValue: string): Promise<LookupResult> {
     const normalizedParam = paramName.trim().toLowerCase()
+    if (NON_ID_FIELDS.has(normalizedParam)) {
+      const { snapshot } = await ensureFreshCache()
+      throw new Error(
+        `Unsupported query parameter "${paramName}". Use one of: ${snapshot.supportedQueryParams.join(', ')}`
+      )
+    }
+
     let { snapshot, recached } = await ensureFreshCache()
     let field = snapshot.queryParamToField[normalizedParam]
 

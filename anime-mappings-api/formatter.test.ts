@@ -199,14 +199,18 @@ test('exact episode key order, no S1/S2 keys, and future unaired episodes exclud
   }
 
   const out = formatAniZipEntry(CHOBITS, meta, nowMs)
-  assert.equal('S1' in out, false)
-  assert.equal('5' in out, false)
-  assert.equal('titles' in out, false)
-  assert.equal('episodes' in out, false)
-  assert.equal('mappings' in out, false)
-  assert.deepEqual(Object.keys(out), ['1', '2', '3', '4'])
+  assert.deepEqual(Object.keys(out), ['titles', 'episodes', 'images', 'mappings'])
+  assert.deepEqual(out.titles, { en: 'Chobits' })
+  assert.deepEqual(out.images, [])
+  assert.equal('S1' in out.episodes, false)
+  assert.equal('5' in out.episodes, false)
+  assert.deepEqual(Object.keys(out.episodes), ['1', '2', '3', '4'])
+  assert.equal('id' in out.mappings, false)
+  const mappingKeys = Object.keys(out.mappings)
+  assert.equal(mappingKeys[mappingKeys.length - 1], 'type')
+  assert.equal(out.mappings.type, 'Tv Show')
 
-  assert.deepEqual(Object.keys(out['1']), [
+  assert.deepEqual(Object.keys(out.episodes['1']), [
     'TvdbSeason',
     'TvdbEpisode',
     'TmdbSeason',
@@ -221,13 +225,13 @@ test('exact episode key order, no S1/S2 keys, and future unaired episodes exclud
     'AnidbEid',
     'Rating'
   ])
-  assert.equal(out['1'].AirDate, '2002-04-02')
-  assert.equal(out['1'].Runtime, 24)
-  assert.equal(out['1'].Overview, 'Overview')
-  assert.equal(out['1'].Image, 'https://img/1.jpg')
-  assert.equal(out['1'].Episode, '1')
-  assert.equal(out['1'].AnidbEid, 677)
-  assert.equal(out['1'].Rating, '7.50')
+  assert.equal(out.episodes['1'].AirDate, '2002-04-02')
+  assert.equal(out.episodes['1'].Runtime, 24)
+  assert.equal(out.episodes['1'].Overview, 'Overview')
+  assert.equal(out.episodes['1'].Image, 'https://img/1.jpg')
+  assert.equal(out.episodes['1'].Episode, '1')
+  assert.equal(out.episodes['1'].AnidbEid, 677)
+  assert.equal(out.episodes['1'].Rating, '7.50')
 })
 
 test('hasEpisodeAired excludes NOT_YET_RELEASED and nextAiringEpisode+', () => {
@@ -270,30 +274,36 @@ test('movies always use TMDB and emit only episode 1 with full fields and null m
     episodesByTmdbCoord: new Map(),
     details: { overview: 'A movie', airDate: '2001-09-01', runtime: 115, rating: '8.20' }
   })
-  assert.deepEqual(Object.keys(out), ['1'])
-  assert.equal(out['1'].TvdbSeason, null)
-  assert.equal(out['1'].TvdbEpisode, null)
-  assert.equal(out['1'].TmdbSeason, null)
-  assert.equal(out['1'].TmdbEpisode, null)
-  assert.equal(out['1'].AbsoluteEpisode, 1)
-  assert.equal(out['1'].Image, 'https://img/movie-ep1.jpg')
-  assert.equal(out['1'].Overview, 'Ep1 desc')
-  assert.equal(out['1'].AirDate, '2001-09-01')
-  assert.equal(out['1'].Runtime, 115)
-  assert.equal(out['1'].Rating, '8.20')
-  assert.equal(out['1'].AnidbEid, 8544)
-  assert.equal(out['1'].Episode, '1')
+  assert.deepEqual(Object.keys(out.episodes), ['1'])
+  assert.equal(out.episodes['1'].TvdbSeason, null)
+  assert.equal(out.episodes['1'].TvdbEpisode, null)
+  assert.equal(out.episodes['1'].TmdbSeason, null)
+  assert.equal(out.episodes['1'].TmdbEpisode, null)
+  assert.equal(out.episodes['1'].AbsoluteEpisode, 1)
+  assert.equal(out.episodes['1'].Image, 'https://img/movie-ep1.jpg')
+  assert.equal(out.episodes['1'].Overview, 'Ep1 desc')
+  assert.equal(out.episodes['1'].AirDate, '2001-09-01')
+  assert.equal(out.episodes['1'].Runtime, 115)
+  assert.equal(out.episodes['1'].Rating, '8.20')
+  assert.equal(out.episodes['1'].AnidbEid, 8544)
+  assert.equal(out.episodes['1'].Episode, '1')
+  assert.deepEqual(out.images, [{ coverType: 'Fanart', url: 'https://img/fanart.jpg' }])
 })
 
-test('future extra ID fields in SIMPLYAKIB/Mappings are preserved automatically in mappings', () => {
+test('future extra ID fields in SIMPLYAKIB/Mappings are preserved automatically in mappings without id and with type last', () => {
   const extended: MappingEntry = {
     ...MOVIE_ENTRY,
+    SilverYasha_Id: 2652,
     NewPlatform_Id: 424242
   }
   const mappings = buildMappingsObject(extended)
   assert.equal(mappings.new_platform_id, 424242)
+  assert.equal(mappings.silveryasha_id, 2652)
   assert.equal(mappings.anilist_id, 5)
-  assert.equal(mappings.id, 2)
+  assert.equal('id' in mappings, false)
+  const keys = Object.keys(mappings)
+  assert.equal(keys[keys.length - 1], 'type')
+  assert.equal(mappings.type, 'Movie')
 })
 
 test('null end expands up to last episode of season and filters out non-aired episodes', () => {
@@ -317,9 +327,9 @@ test('null end expands up to last episode of season and filters out non-aired ep
   }
 
   const out = formatAniZipEntry(openEnded, meta, nowMs)
-  assert.deepEqual(Object.keys(out), ['1', '2'])
-  assert.equal(out['1'].TvdbEpisode, 2)
-  assert.equal(out['2'].TvdbEpisode, 3)
+  assert.deepEqual(Object.keys(out.episodes), ['1', '2'])
+  assert.equal(out.episodes['1'].TvdbEpisode, 2)
+  assert.equal(out.episodes['2'].TvdbEpisode, 3)
 })
 
 test('null start starts from very first episode and both null expands full season', () => {
@@ -350,14 +360,14 @@ test('null start starts from very first episode and both null expands full seaso
   }
 
   const outBoth = formatAniZipEntry(bothNull, meta)
-  assert.deepEqual(Object.keys(outBoth), ['1', '2', '3'])
-  assert.equal(outBoth['1'].TvdbEpisode, 1)
-  assert.equal(outBoth['3'].TvdbEpisode, 3)
+  assert.deepEqual(Object.keys(outBoth.episodes), ['1', '2', '3'])
+  assert.equal(outBoth.episodes['1'].TvdbEpisode, 1)
+  assert.equal(outBoth.episodes['3'].TvdbEpisode, 3)
 
   const outStart = formatAniZipEntry(startNull, meta)
-  assert.deepEqual(Object.keys(outStart), ['1', '2', '3'])
-  assert.equal(outStart['1'].TvdbEpisode, 1)
-  assert.equal(outStart['3'].TvdbEpisode, 3)
+  assert.deepEqual(Object.keys(outStart.episodes), ['1', '2', '3'])
+  assert.equal(outStart.episodes['1'].TvdbEpisode, 1)
+  assert.equal(outStart.episodes['3'].TvdbEpisode, 3)
 })
 
 test('whole season null keeps episodes structure with null TVDB/TMDB fields', () => {
@@ -373,18 +383,18 @@ test('whole season null keeps episodes structure with null TVDB/TMDB fields', ()
     episodesByTvdbCoord: new Map(),
     episodesByTmdbCoord: new Map()
   })
-  assert.deepEqual(Object.keys(out), ['1'])
-  assert.equal(out['1'].TvdbSeason, null)
-  assert.equal(out['1'].TvdbEpisode, null)
-  assert.equal(out['1'].TmdbSeason, null)
-  assert.equal(out['1'].TmdbEpisode, null)
-  assert.equal(out['1'].AbsoluteEpisode, 1)
-  assert.equal(out['1'].Overview, 'Desc')
+  assert.deepEqual(Object.keys(out.episodes), ['1'])
+  assert.equal(out.episodes['1'].TvdbSeason, null)
+  assert.equal(out.episodes['1'].TvdbEpisode, null)
+  assert.equal(out.episodes['1'].TmdbSeason, null)
+  assert.equal(out.episodes['1'].TmdbEpisode, null)
+  assert.equal(out.episodes['1'].AbsoluteEpisode, 1)
+  assert.equal(out.episodes['1'].Overview, 'Desc')
 })
 
 test('TMDB fills missing fields when TVDB entry is partial or empty, and null titles are stripped', () => {
   const out = formatAniZipEntry(CHOBITS, {
-    titles: {},
+    titles: { en: null as unknown as string, ja: 'ちょびっツ' },
     images: [],
     episodesByKey: new Map([
       ['1', { title: { en: null as unknown as string, ja: 'ちぃ 目覚める' }, anidbEid: 34 }]
@@ -403,13 +413,14 @@ test('TMDB fills missing fields when TVDB entry is partial or empty, and null ti
       ]
     ])
   })
-  assert.equal(out['1'].AirDate, '2002-04-02')
-  assert.equal(out['1'].Overview, 'TMDB overview fallback')
-  assert.equal(out['1'].Image, 'https://image.tmdb.org/ep1.jpg')
-  assert.equal(out['1'].Runtime, 24)
-  assert.equal(out['1'].Rating, '7.50')
-  assert.equal(out['1'].AnidbEid, 34)
-  assert.deepEqual(out['1'].Title, {
+  assert.deepEqual(out.titles, { ja: 'ちょびっツ' })
+  assert.equal(out.episodes['1'].AirDate, '2002-04-02')
+  assert.equal(out.episodes['1'].Overview, 'TMDB overview fallback')
+  assert.equal(out.episodes['1'].Image, 'https://image.tmdb.org/ep1.jpg')
+  assert.equal(out.episodes['1'].Runtime, 24)
+  assert.equal(out.episodes['1'].Rating, '7.50')
+  assert.equal(out.episodes['1'].AnidbEid, 34)
+  assert.deepEqual(out.episodes['1'].Title, {
     ja: 'ちぃ 目覚める',
     en: 'Chi Awakens',
     de: 'Chii erwacht'

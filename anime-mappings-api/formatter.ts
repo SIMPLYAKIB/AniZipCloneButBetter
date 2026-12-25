@@ -85,14 +85,19 @@ export interface MetadataSourcePlan {
   primaryProvider: 'tmdb' | 'tvdb' | 'none'
 }
 
-export type AniZipFormattedOutput = Record<string, FormattedEpisode>
+export interface AniZipFormattedOutput {
+  titles: Record<string, string>
+  episodes: Record<string, FormattedEpisode>
+  images: AnimeImage[]
+  mappings: Record<string, unknown>
+}
 
 interface ExpandedSlot {
   season: number
   episode: number
 }
 
-const KNOWN_NON_ID_KEYS = new Set(['Tvdb_Season', 'Tmdb_Season', 'Type'])
+const KNOWN_NON_ID_KEYS = new Set(['Id', 'Tvdb_Season', 'Tmdb_Season', 'Type'])
 
 const STANDARD_ID_KEY_MAP = new Map<string, string>([
   ['AnimePlanet_Id', 'animeplanet_id'],
@@ -108,7 +113,16 @@ const STANDARD_ID_KEY_MAP = new Map<string, string>([
   ['Simkl_Id', 'simkl_id'],
   ['AnimeNewsNetwork_Id', 'animenewsnetwork_id'],
   ['AnimeCountdown_Id', 'animecountdown_id'],
-  ['Id', 'id']
+  ['Annict_Id', 'annict_id'],
+  ['Trakt_Id', 'trakt_id'],
+  ['Shoboi_Id', 'shoboi_id'],
+  ['Notify_Id', 'notify_id'],
+  ['Hikka_Id', 'hikka_id'],
+  ['Kaize_Id', 'kaize_id'],
+  ['Nautiljon_Id', 'nautiljon_id'],
+  ['SilverYasha_Id', 'silveryasha_id'],
+  ['Otakotaku_Id', 'otakotaku_id'],
+  ['Letterboxd_Id', 'letterboxd_id']
 ])
 
 function toSnakeLower(key: string): string {
@@ -468,8 +482,8 @@ export function hasEpisodeAired(
 }
 
 /**
- * Builds the `mappings` object matching api.ani.zip keys AND preserving any extra/future IDs
- * added to SIMPLYAKIB/Mappings automatically.
+ * Builds the `mappings` object containing all tracker IDs (never the internal row `Id`),
+ * any future extra ID fields added to SIMPLYAKIB/Mappings automatically, and `type` last.
  */
 export function buildMappingsObject(entry: MappingEntry): Record<string, unknown> {
   const tmdbVal =
@@ -479,11 +493,9 @@ export function buildMappingsObject(entry: MappingEntry): Record<string, unknown
     animeplanet_id: entry.AnimePlanet_Id ?? null,
     kitsu_id: entry.Kitsu_Id ?? null,
     mal_id: entry.MyAnimeList_Id ?? null,
-    type: normalizeTypeForOutput(entry.Type),
     anilist_id: entry.Anilist_Id ?? null,
     anisearch_id: entry.AniSearch_Id ?? null,
     anidb_id: entry.AniDb_Id ?? null,
-    notifymoe_id: ('NotifyMoe_Id' in entry ? entry.NotifyMoe_Id : null) ?? null,
     livechart_id: entry.LiveChart_Id ?? null,
     thetvdb_id: entry.Tvdb_Id ?? null,
     imdb_id: entry.Imdb_Id ?? null,
@@ -491,18 +503,30 @@ export function buildMappingsObject(entry: MappingEntry): Record<string, unknown
     simkl_id: entry.Simkl_Id ?? null,
     animenewsnetwork_id: entry.AnimeNewsNetwork_Id ?? null,
     animecountdown_id: entry.AnimeCountdown_Id ?? null,
-    id: entry.Id ?? null
+    annict_id: entry.Annict_Id ?? null,
+    trakt_id: entry.Trakt_Id ?? null,
+    shoboi_id: entry.Shoboi_Id ?? null,
+    notify_id: entry.Notify_Id ?? null,
+    hikka_id: entry.Hikka_Id ?? null,
+    kaize_id: entry.Kaize_Id ?? null,
+    nautiljon_id: entry.Nautiljon_Id ?? null,
+    silveryasha_id: entry.SilverYasha_Id ?? null,
+    otakotaku_id: entry.Otakotaku_Id ?? null,
+    letterboxd_id: entry.Letterboxd_Id ?? null
   }
 
   // Automatically include any new/extra ID fields added to SIMPLYAKIB/Mappings in the future
   for (const [key, value] of Object.entries(entry)) {
     if (KNOWN_NON_ID_KEYS.has(key) || STANDARD_ID_KEY_MAP.has(key)) continue
-    if (key === 'NotifyMoe_Id') continue
     const outKey = toSnakeLower(key)
+    if (outKey === 'id' || outKey === 'type') continue
     if (!(outKey in mappings)) {
       mappings[outKey] = value ?? null
     }
   }
+
+  // Place `type` at the very end
+  mappings.type = entry.Type ?? null
 
   return mappings
 }
@@ -588,11 +612,13 @@ function mergeEpisodeField<T>(...values: Array<T | null | undefined>): T | null 
 }
 
 /**
- * Formats a SIMPLYAKIB/Mappings entry + live uncached metadata directly into an episode map:
- * `{ "1": { TvdbSeason, TvdbEpisode, TmdbSeason, TmdbEpisode, AbsoluteEpisode, Title, AirDate, Runtime, Overview, Image, Episode, AnidbEid, Rating }, ... }`
+ * Formats a SIMPLYAKIB/Mappings entry + live metadata into:
+ * `{ titles, episodes, images, mappings }`
  *
- * - NO ani.zip wrapper (no top-level titles/episodes/episodeCount/specialCount/images/mappings).
- * - Works identically for both movies (ONLY episode "1") and TV shows.
+ * - `titles`: cleaned localized show/movie titles (no null/empty values).
+ * - `episodes`: sequential episode map with 13 PascalCase fields (movies emit ONLY "1").
+ * - `images`: array of `{ coverType, url }` artwork entries.
+ * - `mappings`: all tracker IDs (never row `Id`), with `type` placed last.
  * - Unavailable coordinates stay `null` instead of being omitted.
  * - Field fallback priority: TVDB -> TMDB -> byKey (ani.zip / Kitsu).
  * - NO S1/S2 keys and NO unaired episodes.
@@ -623,7 +649,7 @@ export function formatAniZipEntry(
     skeletons = mappedSkeletons ?? buildFallbackSkeletons(metadata)
   }
 
-  const episodes: AniZipFormattedOutput = {}
+  const episodes: Record<string, FormattedEpisode> = {}
 
   for (const slot of skeletons) {
     const tvdbCoord =
@@ -712,5 +738,21 @@ export function formatAniZipEntry(
     episodes[slot.episodeKey] = formatted
   }
 
-  return episodes
+  const images = Array.isArray(metadata.images)
+    ? metadata.images.filter(
+        img =>
+          img &&
+          typeof img.coverType === 'string' &&
+          img.coverType.trim().length > 0 &&
+          typeof img.url === 'string' &&
+          img.url.trim().length > 0
+      )
+    : []
+
+  return {
+    titles: cleanTitles(metadata.titles),
+    episodes,
+    images,
+    mappings: buildMappingsObject(entry)
+  }
 }

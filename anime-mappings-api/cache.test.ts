@@ -133,8 +133,10 @@ test('loads once, serves repeated lookups from cache, and supports short + *_id 
   assert.equal(r3.recached, false)
   assert.equal((r3.data as MappingEntry).Anilist_Id, 1)
 
-  const r4 = await cache.lookupMappings('id', '41')
-  assert.equal((r4.data as MappingEntry).Anilist_Id, 59)
+  // ?id is explicitly NOT allowed (it is not a tracker ID)
+  await assert.rejects(() => cache.lookupMappings('id', '41'), /Unsupported query parameter/)
+  assert.equal('id' in (cache.getSnapshot()?.queryParamToField ?? {}), false)
+  assert.equal(cache.getSnapshot()?.supportedQueryParams.includes('id'), false)
 
   // Newly added numeric & string IDs from SIMPLYAKIB/Mappings
   const rAnnict = await cache.lookupMappings('annict', '360')
@@ -182,13 +184,13 @@ test('auto-detects all ID fields before Tvdb_Season in order (including future I
     customEntry
   ])
 
-  assert.deepEqual(fields, ['Id', 'Anilist_Id', 'Ann_Id', 'Iact_Id'])
+  assert.deepEqual(fields, ['Anilist_Id', 'Ann_Id', 'Iact_Id'])
   const paramMap = buildQueryParamMap(fields)
   assert.equal(paramMap.ann, 'Ann_Id')
   assert.equal(paramMap.ann_id, 'Ann_Id')
   assert.equal(paramMap.iact, 'Iact_Id')
   assert.equal(paramMap.iact_id, 'Iact_Id')
-  assert.equal(paramMap.id, 'Id')
+  assert.equal('id' in paramMap, false)
   assert.equal('id_id' in paramMap, false)
   assert.equal('type' in paramMap, false)
   assert.equal('tvdb_season' in paramMap, false)
@@ -436,4 +438,36 @@ test('episodeCache enforces exact 18 allowlisted ID fields, rejects raw URLs and
   clock += 1
   assert.equal(epCache.getCachedEpisodes('anilist_id', 1), null)
   assert.equal(epCache.getCachedEpisodesForEntry(ENTRY_1), null)
+})
+
+test('episodeCache shares cache hit across different tracker IDs (anilist 21, mal 21, anidb 69)', () => {
+  const onePiece: MappingEntry = {
+    ...ENTRY_1,
+    Id: 21,
+    Anilist_Id: 21,
+    MyAnimeList_Id: 21,
+    AniDb_Id: 69,
+    Kitsu_Id: 12
+  }
+
+  const epCache = createEpisodeCache<{ titles: Record<string, string>; episodes: Record<string, unknown> }>()
+  const payload = {
+    titles: { en: 'One Piece' },
+    episodes: { '1': { Episode: '1' } }
+  }
+
+  epCache.setCachedEpisodesForEntry(onePiece, payload, CACHE_TTL_MS)
+
+  assert.deepEqual(epCache.getCachedEpisodes('anilist_id', 21), payload)
+  assert.deepEqual(epCache.getCachedEpisodes('myanimelist_id', 21), payload)
+  assert.deepEqual(epCache.getCachedEpisodes('anidb_id', 69), payload)
+  assert.deepEqual(
+    epCache.getCachedEpisodesForEntry({
+      ...onePiece,
+      Anilist_Id: null,
+      MyAnimeList_Id: null,
+      AniDb_Id: 69
+    }),
+    payload
+  )
 })
