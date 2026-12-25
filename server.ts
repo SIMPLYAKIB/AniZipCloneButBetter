@@ -10,8 +10,10 @@ import {
   CACHE_MAX_BYTES,
   RESPONSE_GZIP_LEVEL,
   SUPPORTED_QUERY_PARAMS,
+  UnsupportedParamError,
   computeEpisodeCacheTtlDetails,
   episodeCache,
+  getCacheMemoryStats,
   gunzipToBuffer,
   gzipBuffer,
   lookupMappings,
@@ -55,6 +57,7 @@ function sendBuffer(
   isGzip: boolean,
   headOnly = false
 ): void {
+  if (res.writableEnded || res.destroyed) return
   const headers: Record<string, string | number> = {
     ...NO_CACHE_HEADERS,
     'Content-Length': body.byteLength
@@ -70,27 +73,6 @@ function sendBuffer(
   res.end(body)
 }
 
-function sendGzippedBuffer(
-  req: IncomingMessage,
-  res: ServerResponse,
-  status: number,
-  cachedGzipBuffer: Buffer,
-  headOnly = false
-): void {
-  if (acceptsGzip(req)) {
-    if (CACHE_GZIP_LEVEL === RESPONSE_GZIP_LEVEL) {
-      sendBuffer(res, status, cachedGzipBuffer, true, headOnly)
-      return
-    }
-    const raw = gunzipToBuffer(cachedGzipBuffer)
-    const responseGz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
-    sendBuffer(res, status, responseGz, true, headOnly)
-    return
-  }
-  const raw = gunzipToBuffer(cachedGzipBuffer)
-  sendBuffer(res, status, raw, false, headOnly)
-}
-
 function sendJson(
   req: IncomingMessage,
   res: ServerResponse,
@@ -98,13 +80,56 @@ function sendJson(
   payload: unknown,
   headOnly = false
 ): void {
+  if (res.writableEnded || res.destroyed) return
   const raw = Buffer.from(JSON.stringify(payload), 'utf8')
   if (acceptsGzip(req)) {
-    const gz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
-    sendBuffer(res, status, gz, true, headOnly)
-    return
+    try {
+      const gz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
+      sendBuffer(res, status, gz, true, headOnly)
+      return
+    } catch (err) {
+      console.error('[server] Response gzip compression failed, sending uncompressed:', err)
+    }
   }
   sendBuffer(res, status, raw, false, headOnly)
+}
+
+function sendError(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  message: string,
+  extras: Record<string, unknown> = {},
+  headOnly = false
+): void {
+  sendJson(req, res, status, { error: true, message, ...extras }, headOnly)
+}
+
+function sendGzippedBuffer(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  cachedGzipBuffer: Buffer,
+  headOnly = false
+): void {
+  if (res.writableEnded || res.destroyed) return
+  try {
+    if (acceptsGzip(req)) {
+      if (CACHE_GZIP_LEVEL === RESPONSE_GZIP_LEVEL) {
+        sendBuffer(res, status, cachedGzipBuffer, true, headOnly)
+        return
+      }
+      const raw = gunzipToBuffer(cachedGzipBuffer)
+      const responseGz = gzipBuffer(raw, RESPONSE_GZIP_LEVEL)
+      sendBuffer(res, status, responseGz, true, headOnly)
+      return
+    }
+    const raw = gunzipToBuffer(cachedGzipBuffer)
+    sendBuffer(res, status, raw, false, headOnly)
+  } catch (err) {
+    console.error('[server] Failed to prepare gzipped response:', err)
+    sendError(req, res, 500, 'Failed to decompress cached response', {}, headOnly)
+  }
 }
 
 function findQueryParam(
@@ -146,36 +171,46 @@ async function resolveEntryGzip(entry: MappingEntry): Promise<Buffer> {
 
 async function resolveEntryObject(entry: MappingEntry): Promise<AniZipFormattedOutput> {
   const gz = await resolveEntryGzip(entry)
-  return JSON.parse(gunzipToBuffer(gz).toString('utf8')) as AniZipFormattedOutput
+  try {
+    return JSON.parse(gunzipToBuffer(gz).toString('utf8')) as AniZipFormattedOutput
+  } catch (err) {
+    const cached = episodeCache.getCachedRecordForEntry(entry)
+    if (cached && cached.gzipBuffer === gz) {
+      episodeCache.deleteRecord(cached)
+    }
+    throw err
+  }
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const method = (req.method || 'GET').toUpperCase()
-  const requestUrl = new URL(req.url || '/', `http://localhost:${PORT}`)
+  const headOnly = method === 'HEAD'
+
+  let requestUrl: URL
+  try {
+    requestUrl = new URL(req.url || '/', `http://localhost:${PORT}`)
+  } catch {
+    sendError(req, res, 400, 'Invalid request URL', {}, headOnly)
+    return
+  }
+
   const pathname = requestUrl.pathname.replace(/\/+$/, '') || '/'
 
   if (pathname !== '/mappings') {
-    sendJson(
-      req,
-      res,
-      404,
-      {
-        error: 'Not found',
-        usage: '/mappings?anilist=1'
-      },
-      method === 'HEAD'
-    )
+    sendError(req, res, 404, 'Not found', { usage: '/mappings?anilist=1' }, headOnly)
     return
   }
 
   if (method === 'OPTIONS') {
-    res.writeHead(204, NO_CACHE_HEADERS)
-    res.end()
+    if (!res.writableEnded && !res.destroyed) {
+      res.writeHead(204, NO_CACHE_HEADERS)
+      res.end()
+    }
     return
   }
 
   if (method !== 'GET' && method !== 'HEAD') {
-    sendJson(req, res, 405, { error: 'Method not allowed' })
+    sendError(req, res, 405, 'Method not allowed')
     return
   }
 
@@ -192,16 +227,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   const matched = findQueryParam(requestUrl.searchParams, queryParamToField)
   if (!matched) {
-    sendJson(
+    sendError(
       req,
       res,
       400,
-      {
-        error: 'Missing or unsupported ID query parameter',
-        example: '/mappings?anilist=1',
-        supportedParams
-      },
-      method === 'HEAD'
+      'Missing or unsupported ID query parameter',
+      { example: '/mappings?anilist=1', supportedParams },
+      headOnly
     )
     return
   }
@@ -209,21 +241,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   try {
     const result = await lookupMappings(matched.key, matched.value)
     if (!result.data) {
-      sendJson(
-        req,
-        res,
-        404,
-        {
-          error: 'Anime not found'
-        },
-        method === 'HEAD'
-      )
+      sendError(req, res, 404, 'Anime not found', {}, headOnly)
       return
     }
 
     if (!result.isMulti) {
       const gzipBuffer = await resolveEntryGzip(result.data as MappingEntry)
-      sendGzippedBuffer(req, res, 200, gzipBuffer, method === 'HEAD')
+      sendGzippedBuffer(req, res, 200, gzipBuffer, headOnly)
       return
     }
 
@@ -239,28 +263,56 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       formattedMap[id] = value
     }
 
-    sendJson(req, res, 200, formattedMap, method === 'HEAD')
+    sendJson(req, res, 200, formattedMap, headOnly)
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal server error'
-    sendJson(req, res, 502, { error: message }, method === 'HEAD')
+    if (err instanceof UnsupportedParamError) {
+      sendError(req, res, 400, err.message, { supportedParams: err.supportedParams }, headOnly)
+      return
+    }
+    const message = err instanceof Error && err.message ? err.message : 'Internal server error'
+    sendError(req, res, 502, message, {}, headOnly)
   }
 }
 
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
 const server = http.createServer((req, res) => {
+  res.on('error', err => {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code !== 'EPIPE' && code !== 'ECONNRESET') {
+      console.error('[server] Response stream error:', err)
+    }
+  })
+
   handleRequest(req, res).catch(err => {
     console.error('[server] Unhandled request error:', err)
+    if (res.writableEnded || res.destroyed) return
     if (!res.headersSent) {
-      sendJson(req, res, 500, { error: 'Internal server error' })
+      sendError(req, res, 500, 'Internal server error')
     } else {
       res.end()
     }
   })
 })
 
+server.on('error', err => {
+  console.error('[server] Server error:', err)
+})
+
+process.on('unhandledRejection', reason => {
+  console.error('[process] Unhandled promise rejection:', reason)
+})
+
+process.on('uncaughtException', err => {
+  console.error('[process] Uncaught exception:', err)
+})
+
 server.listen(PORT, '0.0.0.0', () => {
   const maxMb = Number((CACHE_MAX_BYTES / (1024 * 1024)).toFixed(2))
   console.log(
-    `anime-mappings-api /mappings server listening on http://localhost:${PORT} (episode cache limit: ${maxMb} MB, cache gzip: ${CACHE_GZIP_LEVEL}, response gzip: ${RESPONSE_GZIP_LEVEL})`
+    `anime-mappings-api /mappings server listening on http://localhost:${PORT} (shared cache limit: ${maxMb} MB, cache gzip: ${CACHE_GZIP_LEVEL}, response gzip: ${RESPONSE_GZIP_LEVEL})`
   )
   // Warm up both the mappings dataset cache and the 30-min sub.json schedule cache on boot
   Promise.all([
@@ -268,7 +320,7 @@ server.listen(PORT, '0.0.0.0', () => {
       .ensureFreshCache()
       .then(({ snapshot }) => {
         console.log(
-          `[cache] Loaded ${snapshot.entries.length} entries (${snapshot.idFields.length} ID fields) from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
+          `[cache] Loaded ${snapshot.entryCount} entries (${snapshot.idFields.length} ID fields, ${snapshot.chunks.length} gzip chunks, ${formatMb(snapshot.byteLength)}) from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
         )
       })
       .catch(err => {
@@ -278,11 +330,16 @@ server.listen(PORT, '0.0.0.0', () => {
       .ensureFreshCache()
       .then(({ snapshot }) => {
         console.log(
-          `[cache] Loaded ${snapshot.byAnilistId.size} sub schedules from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
+          `[cache] Loaded ${snapshot.entryCount} sub schedules (${formatMb(snapshot.byteLength)} gzip) from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
         )
       })
       .catch(err => {
         console.error('[cache] Initial sub schedule warmup failed (will retry on first request):', err)
       })
-  ])
+  ]).then(() => {
+    const stats = getCacheMemoryStats()
+    console.log(
+      `[cache] Shared RAM budget: mappings ${formatMb(stats.mappingsBytes)} + sub ${formatMb(stats.subScheduleBytes)} + episodes ${formatMb(stats.episodeBytes)} = ${formatMb(stats.totalBytes)} / ${stats.maxMb} MB (${formatMb(stats.remainingBytes)} free for episodes)`
+    )
+  })
 })

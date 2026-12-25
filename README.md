@@ -123,19 +123,19 @@ Every successful request returns a JSON object with four top-level fields in ord
 
 ## Caching (`cache.ts`)
 
-All caching is handled inside `cache.ts` through replaceable store adapters (`CacheStore`, `SubScheduleStore`, `EpisodeCacheStore`).
+All caching is handled inside `cache.ts` through replaceable store adapters (`CacheStore`, `SubScheduleStore`, `EpisodeCacheStore`). All three caches store their data **gzip-compressed** in RAM (default level **6**, configurable `0–9` with `CACHE_GZIP_LEVEL`) and share a single memory limit of **512 MB** by default (configurable with `CACHE_MAX_MB`). The compressed sizes of `mappingsCache` and `subScheduleCache` count toward `CACHE_MAX_MB`, and `episodeCache` uses the remaining space.
 
 1. **Mappings cache (`mappingsCache`)**
-   - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day**.
+   - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day** in small gzip-compressed chunks (256 entries per chunk) so lookups decompress only the needed chunk.
    - Automatically detects every tracker ID field in repository order up to right before `Tvdb_Season`:
      `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`.
    - Replaces the entire cache atomically when empty, after 1 day, or when a requested ID is missing.
 2. **Sub schedule cache (`subScheduleCache`)**
-   - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes**, indexed by AniList `id`.
+   - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes** as a single gzip-compressed index keyed by AniList `id`.
 3. **Episode cache (`episodeCache`)**
    - Caches formatted responses for **1 day** by default so repeated lookups skip external metadata calls.
-   - Stores each cached entry compressed with **gzip** in memory (default level **6**, configurable `0–9` with `CACHE_GZIP_LEVEL`) to keep RAM usage low and serves the pre-compressed buffer directly when `CACHE_GZIP_LEVEL` matches `RESPONSE_GZIP_LEVEL`.
-   - Uses a default memory limit of **512 MB** (configurable with the `CACHE_MAX_MB` environment variable). When the limit is reached, expired entries are pruned first and then least-recently-used entries are evicted automatically.
+   - Stores each cached entry compressed with **gzip** at `CACHE_GZIP_LEVEL` and serves the pre-compressed buffer directly when `CACHE_GZIP_LEVEL` matches `RESPONSE_GZIP_LEVEL`.
+   - When the shared `CACHE_MAX_MB` limit is reached (including space used by `mappingsCache` and `subScheduleCache`), expired episode entries are pruned first and then least-recently-used entries are evicted automatically.
    - Shares the same compressed entry across all allowlisted tracker IDs belonging to the same anime (for example, a lookup by `anilist=21` serves instant cache hits for `mal=21` and `anidb=69`), counting its size only once.
    - When the anime's AniList ID appears in `sub.json`, past episodes are ignored and the first future episode is checked; if it airs in less than 24 hours, the response is cached for that exact remaining time.
    - Raw request URLs are never used as cache keys.
@@ -175,6 +175,15 @@ Optional environment variables (`PORT`, `CACHE_MAX_MB`, `CACHE_GZIP_LEVEL`, `RES
 ## API Usage
 
 Only `GET /mappings` is exposed. All other routes return `404`. Comma-separated multi-ID lookups are supported (for example `/mappings?anilist=1,59`).
+
+Error responses use a consistent JSON format (`400` for invalid URLs or missing/unsupported parameters, `404` when an anime or route is not found, `405` for unsupported methods, and `500`/`502` for unexpected or upstream failures):
+
+```json
+{
+  "error": true,
+  "message": "Anime not found"
+}
+```
 
 ```text
 GET /mappings?anilist=1

@@ -5,10 +5,13 @@
  * 1. Mappings dataset cache (`mappingsCache`):
  *    - Fetches from SIMPLYAKIB/Mappings for 1 day (`CACHE_TTL_MS`).
  *    - Auto-detects all ID fields in exact ranking order up to right before `Tvdb_Season`.
+ *    - Stored gzip-compressed in small chunks (`MAPPINGS_CHUNK_SIZE`) at `CACHE_GZIP_LEVEL`
+ *      and counted under the shared `CACHE_MAX_MB` RAM budget.
  *    - Replaces the WHOLE cache atomically when empty, expired (1 day), or on an ID miss.
  * 2. Sub airing schedule cache (`subScheduleCache`):
  *    - Fetches from SIMPLYAKIB/AnimeSchedules `sub.json` for 30 minutes (`SUB_CACHE_TTL_MS`).
- *    - Indexes schedules by AniList `id` so episode TTL lookup is O(1).
+ *    - Stored gzip-compressed at `CACHE_GZIP_LEVEL` and counted under the shared
+ *      `CACHE_MAX_MB` RAM budget.
  * 3. Episode response cache (`episodeCache`):
  *    - Caches formatted episode maps keyed ONLY by the 18 allowlisted ID fields
  *      (never raw URLs, and never extra ID fields like `tvdb_id`, `tmdb_id`, `imdb_id`,
@@ -17,8 +20,9 @@
  *    - If the entry's AniList ID exists in `sub.json` and has a future episode airing
  *      within the next 24 hours, caches for the exact remaining time until that first
  *      future episode (past episodes are ignored).
- *    - Stores compressed gzip Buffers only (default limit: 512 MB via CACHE_MAX_MB,
- *      default level: 6 via CACHE_GZIP_LEVEL) with expired-entry pruning and LRU eviction.
+ *    - Stores compressed gzip Buffers only (default level: 6 via CACHE_GZIP_LEVEL)
+ *      using the remaining space inside the shared `CACHE_MAX_MB` limit (default: 512 MB)
+ *      with expired-entry pruning and LRU eviction.
  */
 
 import { gunzipSync, gzipSync } from 'node:zlib'
@@ -33,6 +37,20 @@ export const CACHE_TTL_MS = 1 * 24 * 60 * 60 * 1000 // 1 day
 export const SUB_CACHE_TTL_MS = 30 * 60 * 1000 // 30 minutes
 export const DEFAULT_CACHE_MAX_MB = 512
 export const DEFAULT_GZIP_LEVEL = 6
+export const MAPPINGS_CHUNK_SIZE = 256
+
+export class UnsupportedParamError extends Error {
+  readonly statusCode = 400
+  readonly supportedParams: string[]
+
+  constructor(paramName: string, supportedParams: string[]) {
+    super(
+      `Unsupported query parameter "${paramName}". Use one of: ${supportedParams.join(', ')}`
+    )
+    this.name = 'UnsupportedParamError'
+    this.supportedParams = supportedParams
+  }
+}
 
 export function resolveCacheMaxBytes(rawMb?: string | number | null): number {
   const parsed =
@@ -270,10 +288,13 @@ export const ID_FIELDS: readonly MappingIdField[] = DEFAULT_ID_FIELDS
 export const QUERY_PARAM_TO_FIELD: Record<string, MappingIdField> = buildQueryParamMap(DEFAULT_ID_FIELDS)
 export const SUPPORTED_QUERY_PARAMS: string[] = Object.keys(QUERY_PARAM_TO_FIELD)
 
-export type CacheIndexes = Record<MappingIdField, Map<string, MappingEntry>>
+export type CacheIndexes = Record<MappingIdField, Map<string, number>>
 
 export interface MappingsCacheSnapshot {
-  entries: MappingEntry[]
+  chunks: Buffer[]
+  byteLength: number
+  entryCount: number
+  gzipLevel: number
   idFields: MappingIdField[]
   queryParamToField: Record<string, MappingIdField>
   supportedQueryParams: string[]
@@ -310,10 +331,12 @@ function createMemoryStore<T>(): { get(): T | null; set(value: T): void; clear()
 export interface MappingsCacheOptions {
   sourceUrl?: string
   ttlMs?: number
+  gzipLevel?: number
   fetchImpl?: typeof fetch
   now?: () => number
   store?: CacheStore
   timeoutMs?: number
+  onSizeChange?: (bytes: number) => void
 }
 
 export interface LookupResult {
@@ -375,13 +398,15 @@ export function buildCacheSnapshot(
   {
     sourceUrl = MAPPINGS_SOURCE_URL,
     ttlMs = CACHE_TTL_MS,
-    cachedAt = Date.now()
-  }: { sourceUrl?: string; ttlMs?: number; cachedAt?: number } = {}
+    cachedAt = Date.now(),
+    gzipLevel = CACHE_GZIP_LEVEL
+  }: { sourceUrl?: string; ttlMs?: number; cachedAt?: number; gzipLevel?: number } = {}
 ): MappingsCacheSnapshot {
   if (!Array.isArray(rawDataset)) {
     throw new Error('Mappings source returned invalid data (expected a JSON array)')
   }
 
+  const resolvedLevel = resolveGzipLevel(gzipLevel)
   const entries: MappingEntry[] = []
   let lastUpdated: number | null = null
 
@@ -403,18 +428,33 @@ export function buildCacheSnapshot(
   const queryParamToField = buildQueryParamMap(idFields)
   const supportedQueryParams = Object.keys(queryParamToField)
   const indexes = createEmptyIndexes(idFields)
+  const chunks: Buffer[] = []
+  let byteLength = 0
 
-  for (const entry of entries) {
-    for (const field of idFields) {
-      const key = normalizeLookupKey(field, entry[field])
-      if (key !== null && !indexes[field].has(key)) {
-        indexes[field].set(key, entry)
+  for (let start = 0; start < entries.length; start += MAPPINGS_CHUNK_SIZE) {
+    const chunkIndex = chunks.length
+    const slice = entries.slice(start, start + MAPPINGS_CHUNK_SIZE)
+    const compressed = gzipBuffer(JSON.stringify(slice), resolvedLevel)
+    chunks.push(compressed)
+    byteLength += compressed.byteLength
+
+    for (let offset = 0; offset < slice.length; offset++) {
+      const entry = slice[offset]
+      const position = chunkIndex * MAPPINGS_CHUNK_SIZE + offset
+      for (const field of idFields) {
+        const key = normalizeLookupKey(field, entry[field])
+        if (key !== null && !indexes[field].has(key)) {
+          indexes[field].set(key, position)
+        }
       }
     }
   }
 
   return {
-    entries,
+    chunks,
+    byteLength,
+    entryCount: entries.length,
+    gzipLevel: resolvedLevel,
     idFields,
     queryParamToField,
     supportedQueryParams,
@@ -440,23 +480,35 @@ export function isSnapshotExpired(
 export function createMappingsCache(options: MappingsCacheOptions = {}) {
   const sourceUrl = options.sourceUrl ?? MAPPINGS_SOURCE_URL
   const ttlMs = options.ttlMs ?? CACHE_TTL_MS
+  const gzipLevel = resolveGzipLevel(options.gzipLevel ?? CACHE_GZIP_LEVEL)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const now = options.now ?? (() => Date.now())
   const timeoutMs = options.timeoutMs ?? 30_000
+  const onSizeChange = options.onSizeChange
 
   let store: CacheStore = options.store ?? createMemoryStore<MappingsCacheSnapshot>()
   let inFlightRefresh: Promise<MappingsCacheSnapshot> | null = null
 
+  function notifySize(): void {
+    onSizeChange?.(store.get()?.byteLength ?? 0)
+  }
+
   function setStore(nextStore: CacheStore): void {
     store = nextStore
+    notifySize()
   }
 
   function getSnapshot(): MappingsCacheSnapshot | null {
     return store.get()
   }
 
+  function getByteLength(): number {
+    return store.get()?.byteLength ?? 0
+  }
+
   function clear(): void {
     store.clear()
+    notifySize()
   }
 
   async function replaceWholeCache(): Promise<MappingsCacheSnapshot> {
@@ -483,10 +535,12 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       const snapshot = buildCacheSnapshot(rawDataset, {
         sourceUrl,
         ttlMs,
-        cachedAt: now()
+        cachedAt: now(),
+        gzipLevel
       })
 
       store.set(snapshot)
+      notifySize()
       return snapshot
     })()
 
@@ -506,6 +560,31 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
     return { snapshot: fresh, recached: true }
   }
 
+  function decodeChunkEntry(
+    snapshot: MappingsCacheSnapshot,
+    position: number,
+    decodedChunks: Map<number, MappingEntry[]>
+  ): MappingEntry | null {
+    const chunkIndex = Math.floor(position / MAPPINGS_CHUNK_SIZE)
+    const offset = position % MAPPINGS_CHUNK_SIZE
+    let chunk = decodedChunks.get(chunkIndex)
+    if (!chunk) {
+      const gz = snapshot.chunks[chunkIndex]
+      if (!gz) return null
+      try {
+        const parsed = JSON.parse(gunzipToBuffer(gz).toString('utf8')) as unknown
+        if (!Array.isArray(parsed)) return null
+        chunk = parsed as MappingEntry[]
+        decodedChunks.set(chunkIndex, chunk)
+      } catch (err) {
+        console.error(`[cache] Failed to decompress mappings chunk ${chunkIndex}:`, err)
+        return null
+      }
+    }
+    const entry = chunk[offset]
+    return entry ? cloneEntry(entry) : null
+  }
+
   function readFromSnapshot(
     snapshot: MappingsCacheSnapshot,
     field: MappingIdField,
@@ -516,13 +595,16 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       return { foundAll: false, single: null, multi: Object.fromEntries(ids.map(id => [id, null])) }
     }
 
+    const decodedChunks = new Map<number, MappingEntry[]>()
+
     if (ids.length === 1) {
       const rawId = ids[0]
       const key = normalizeLookupKey(field, rawId)
-      const hit = key !== null ? index.get(key) ?? null : null
+      const position = key !== null ? index.get(key) : undefined
+      const hit = position !== undefined ? decodeChunkEntry(snapshot, position, decodedChunks) : null
       return {
         foundAll: hit !== null,
-        single: hit ? cloneEntry(hit) : null,
+        single: hit,
         multi: {}
       }
     }
@@ -531,9 +613,10 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
     const multi: Record<string, MappingEntry | null> = {}
     for (const rawId of ids) {
       const key = normalizeLookupKey(field, rawId)
-      const hit = key !== null ? index.get(key) ?? null : null
+      const position = key !== null ? index.get(key) : undefined
+      const hit = position !== undefined ? decodeChunkEntry(snapshot, position, decodedChunks) : null
       if (!hit) foundAll = false
-      multi[rawId] = hit ? cloneEntry(hit) : null
+      multi[rawId] = hit
     }
     return { foundAll, single: null, multi }
   }
@@ -541,9 +624,10 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
   async function lookupMappings(paramName: string, rawValue: string): Promise<LookupResult> {
     const normalizedParam = paramName.trim().toLowerCase()
     if (NON_ID_FIELDS.has(normalizedParam)) {
-      const { snapshot } = await ensureFreshCache()
-      throw new Error(
-        `Unsupported query parameter "${paramName}". Use one of: ${snapshot.supportedQueryParams.join(', ')}`
+      const snapshot = store.get()
+      throw new UnsupportedParamError(
+        paramName,
+        snapshot ? snapshot.supportedQueryParams : SUPPORTED_QUERY_PARAMS
       )
     }
 
@@ -561,9 +645,7 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
     }
 
     if (!field) {
-      throw new Error(
-        `Unsupported query parameter "${paramName}". Use one of: ${snapshot.supportedQueryParams.join(', ')}`
-      )
+      throw new UnsupportedParamError(paramName, snapshot.supportedQueryParams)
     }
 
     const ids = [...new Set(String(rawValue).split(',').map(part => part.trim()).filter(Boolean))]
@@ -608,7 +690,9 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
   return {
     sourceUrl,
     ttlMs,
+    gzipLevel,
     getSnapshot,
+    getByteLength,
     setStore,
     clear,
     replaceWholeCache,
@@ -627,7 +711,10 @@ export interface SubScheduleEntry {
 }
 
 export interface SubScheduleSnapshot {
-  byAnilistId: Map<string, SubScheduleEntry[]>
+  gzipBuffer: Buffer
+  byteLength: number
+  entryCount: number
+  gzipLevel: number
   cachedAt: number
   expiresAt: number
   sourceUrl: string
@@ -642,28 +729,34 @@ export interface SubScheduleStore {
 export interface SubScheduleCacheOptions {
   sourceUrl?: string
   ttlMs?: number
+  gzipLevel?: number
   fetchImpl?: typeof fetch
   now?: () => number
   store?: SubScheduleStore
   timeoutMs?: number
+  onSizeChange?: (bytes: number) => void
 }
 
 /**
- * Parses raw JSON from AnimeSchedules `sub.json` and indexes by AniList `id`.
+ * Parses raw JSON from AnimeSchedules `sub.json`, indexes by AniList `id`,
+ * and stores the compact index gzip-compressed in memory.
  */
 export function buildSubScheduleSnapshot(
   rawData: unknown,
   {
     sourceUrl = SUB_SCHEDULE_URL,
     ttlMs = SUB_CACHE_TTL_MS,
-    cachedAt = Date.now()
-  }: { sourceUrl?: string; ttlMs?: number; cachedAt?: number } = {}
+    cachedAt = Date.now(),
+    gzipLevel = CACHE_GZIP_LEVEL
+  }: { sourceUrl?: string; ttlMs?: number; cachedAt?: number; gzipLevel?: number } = {}
 ): SubScheduleSnapshot {
   if (!Array.isArray(rawData)) {
     throw new Error('Sub schedule source returned invalid data (expected a JSON array)')
   }
 
-  const byAnilistId = new Map<string, SubScheduleEntry[]>()
+  const resolvedLevel = resolveGzipLevel(gzipLevel)
+  const byAnilistId: Record<string, SubScheduleEntry[]> = {}
+  let entryCount = 0
 
   for (const item of rawData) {
     if (!item || typeof item !== 'object') continue
@@ -689,11 +782,17 @@ export function buildSubScheduleSnapshot(
 
     if (entries.length === 0) continue
     entries.sort((a, b) => a.airingAt - b.airingAt)
-    byAnilistId.set(anilistKey, entries)
+    if (!(anilistKey in byAnilistId)) entryCount++
+    byAnilistId[anilistKey] = entries
   }
 
+  const compressed = gzipBuffer(JSON.stringify(byAnilistId), resolvedLevel)
+
   return {
-    byAnilistId,
+    gzipBuffer: compressed,
+    byteLength: compressed.byteLength,
+    entryCount,
+    gzipLevel: resolvedLevel,
     cachedAt,
     expiresAt: cachedAt + ttlMs,
     sourceUrl
@@ -738,7 +837,19 @@ export function computeEpisodeCacheTtlDetails(
     return { ttlMs: defaultTtlMs, nextAiringAt: null }
   }
 
-  const nextAiringMs = findNextFutureAiringMs(subSnapshot.byAnilistId.get(key), nowMs)
+  let scheduleEntries: SubScheduleEntry[] | undefined
+  try {
+    const parsed = JSON.parse(gunzipToBuffer(subSnapshot.gzipBuffer).toString('utf8')) as Record<
+      string,
+      SubScheduleEntry[]
+    >
+    scheduleEntries = parsed[key]
+  } catch (err) {
+    console.error('[cache] Failed to decompress sub schedule snapshot:', err)
+    return { ttlMs: defaultTtlMs, nextAiringAt: null }
+  }
+
+  const nextAiringMs = findNextFutureAiringMs(scheduleEntries, nowMs)
   if (nextAiringMs === null) {
     return { ttlMs: defaultTtlMs, nextAiringAt: null }
   }
@@ -763,23 +874,35 @@ export function computeEpisodeCacheTtlMs(
 export function createSubScheduleCache(options: SubScheduleCacheOptions = {}) {
   const sourceUrl = options.sourceUrl ?? SUB_SCHEDULE_URL
   const ttlMs = options.ttlMs ?? SUB_CACHE_TTL_MS
+  const gzipLevel = resolveGzipLevel(options.gzipLevel ?? CACHE_GZIP_LEVEL)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const now = options.now ?? (() => Date.now())
   const timeoutMs = options.timeoutMs ?? 15_000
+  const onSizeChange = options.onSizeChange
 
   let store: SubScheduleStore = options.store ?? createMemoryStore<SubScheduleSnapshot>()
   let inFlightRefresh: Promise<SubScheduleSnapshot> | null = null
 
+  function notifySize(): void {
+    onSizeChange?.(store.get()?.byteLength ?? 0)
+  }
+
   function setStore(nextStore: SubScheduleStore): void {
     store = nextStore
+    notifySize()
   }
 
   function getSnapshot(): SubScheduleSnapshot | null {
     return store.get()
   }
 
+  function getByteLength(): number {
+    return store.get()?.byteLength ?? 0
+  }
+
   function clear(): void {
     store.clear()
+    notifySize()
   }
 
   async function refresh(): Promise<SubScheduleSnapshot> {
@@ -804,9 +927,11 @@ export function createSubScheduleCache(options: SubScheduleCacheOptions = {}) {
       const snapshot = buildSubScheduleSnapshot(rawData, {
         sourceUrl,
         ttlMs,
-        cachedAt: now()
+        cachedAt: now(),
+        gzipLevel
       })
       store.set(snapshot)
+      notifySize()
       return snapshot
     })()
 
@@ -836,7 +961,9 @@ export function createSubScheduleCache(options: SubScheduleCacheOptions = {}) {
   return {
     sourceUrl,
     ttlMs,
+    gzipLevel,
     getSnapshot,
+    getByteLength,
     setStore,
     clear,
     refresh,
@@ -845,7 +972,7 @@ export function createSubScheduleCache(options: SubScheduleCacheOptions = {}) {
 }
 
 /* ========================================================================== *
- *  EPISODE RESPONSE CACHE (level-9 gzip, 512 MB default limit, 18 ID keys)
+ *  EPISODE RESPONSE CACHE (gzip, shared 512 MB default limit, 18 ID keys)
  * ========================================================================== */
 
 export interface CachedEpisodeRecord {
@@ -889,6 +1016,7 @@ export interface EpisodeCacheOptions {
   gzipLevel?: number
   now?: () => number
   store?: EpisodeCacheStore
+  getReservedBytes?: () => number
 }
 
 export interface EpisodeCacheStats {
@@ -897,6 +1025,18 @@ export interface EpisodeCacheStats {
   maxMb: number
   entryCount: number
   keyCount: number
+}
+
+export interface CacheMemoryStats {
+  maxBytes: number
+  maxMb: number
+  mappingsBytes: number
+  subScheduleBytes: number
+  episodeBytes: number
+  totalBytes: number
+  remainingBytes: number
+  episodeEntryCount: number
+  episodeKeyCount: number
 }
 
 function isUrlLike(value: string): boolean {
@@ -958,11 +1098,17 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
       ? Math.floor(options.maxBytes)
       : CACHE_MAX_BYTES
   const now = options.now ?? (() => Date.now())
+  const getReservedBytes = options.getReservedBytes
   let store: EpisodeCacheStore = options.store ?? createMemoryEpisodeStore()
 
   // Ordered Set of unique stored records (oldest / LRU at the front, newest at the back)
   const records = new Set<CachedEpisodeRecord>()
   let usedBytes = 0
+
+  function getAvailableMaxBytes(): number {
+    const reserved = getReservedBytes ? Math.max(0, Math.floor(getReservedBytes())) : 0
+    return Math.max(0, maxBytes - reserved)
+  }
 
   function removeRecord(record: CachedEpisodeRecord): void {
     if (!records.delete(record)) return
@@ -988,17 +1134,30 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
     }
   }
 
-  function ensureCapacity(incomingBytes: number, currentNow: number): boolean {
-    if (incomingBytes > maxBytes) return false
-    if (usedBytes + incomingBytes > maxBytes) {
+  function trimToBudget(currentNow = now()): void {
+    const effectiveMaxBytes = getAvailableMaxBytes()
+    if (usedBytes > effectiveMaxBytes) {
       pruneExpired(currentNow)
     }
-    while (usedBytes + incomingBytes > maxBytes && records.size > 0) {
+    while (usedBytes > effectiveMaxBytes && records.size > 0) {
       const oldest = records.values().next().value as CachedEpisodeRecord | undefined
       if (!oldest) break
       removeRecord(oldest)
     }
-    return usedBytes + incomingBytes <= maxBytes
+  }
+
+  function ensureCapacity(incomingBytes: number, currentNow: number): boolean {
+    const effectiveMaxBytes = getAvailableMaxBytes()
+    if (incomingBytes > effectiveMaxBytes) return false
+    if (usedBytes + incomingBytes > effectiveMaxBytes) {
+      pruneExpired(currentNow)
+    }
+    while (usedBytes + incomingBytes > effectiveMaxBytes && records.size > 0) {
+      const oldest = records.values().next().value as CachedEpisodeRecord | undefined
+      if (!oldest) break
+      removeRecord(oldest)
+    }
+    return usedBytes + incomingBytes <= effectiveMaxBytes
   }
 
   function storeRecord(
@@ -1084,9 +1243,20 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
     return record
   }
 
+  function deleteRecord(record: CachedEpisodeRecord): void {
+    removeRecord(record)
+  }
+
   function getCachedEpisodes(fieldName: string, rawValue: unknown): T | null {
     const record = getCachedRecord(fieldName, rawValue)
-    return record ? decompressGzipToValue<T>(record.gzipBuffer) : null
+    if (!record) return null
+    try {
+      return decompressGzipToValue<T>(record.gzipBuffer)
+    } catch (err) {
+      console.error('[cache] Corrupt episode cache entry removed:', err)
+      removeRecord(record)
+      return null
+    }
   }
 
   function setCachedEpisodes(
@@ -1124,7 +1294,14 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
 
   function getCachedEpisodesForEntry(entry: MappingEntry): T | null {
     const record = getCachedRecordForEntry(entry)
-    return record ? decompressGzipToValue<T>(record.gzipBuffer) : null
+    if (!record) return null
+    try {
+      return decompressGzipToValue<T>(record.gzipBuffer)
+    } catch (err) {
+      console.error('[cache] Corrupt episode cache entry removed:', err)
+      removeRecord(record)
+      return null
+    }
   }
 
   function setCachedRecordForEntry(
@@ -1156,6 +1333,8 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
     clear,
     listKeys,
     getStats,
+    trimToBudget,
+    deleteRecord,
     getCachedRecord,
     getCachedEpisodes,
     setCachedEpisodes,
@@ -1170,21 +1349,58 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
  *  DEFAULT GLOBAL INSTANCES
  * ========================================================================== */
 
+let mappingsReservedBytes = 0
+let subScheduleReservedBytes = 0
+let onSharedBudgetChange: (() => void) | null = null
+
 export const mappingsCache = createMappingsCache({
   sourceUrl: process.env.MAPPINGS_URL?.trim() || MAPPINGS_SOURCE_URL,
-  ttlMs: CACHE_TTL_MS
+  ttlMs: CACHE_TTL_MS,
+  gzipLevel: CACHE_GZIP_LEVEL,
+  onSizeChange: bytes => {
+    mappingsReservedBytes = bytes
+    onSharedBudgetChange?.()
+  }
 })
 
 export const subScheduleCache = createSubScheduleCache({
   sourceUrl: process.env.SUB_SCHEDULE_URL?.trim() || SUB_SCHEDULE_URL,
-  ttlMs: SUB_CACHE_TTL_MS
+  ttlMs: SUB_CACHE_TTL_MS,
+  gzipLevel: CACHE_GZIP_LEVEL,
+  onSizeChange: bytes => {
+    subScheduleReservedBytes = bytes
+    onSharedBudgetChange?.()
+  }
 })
 
 export const episodeCache = createEpisodeCache({
   defaultTtlMs: CACHE_TTL_MS,
   maxBytes: CACHE_MAX_BYTES,
-  gzipLevel: CACHE_GZIP_LEVEL
+  gzipLevel: CACHE_GZIP_LEVEL,
+  getReservedBytes: () => mappingsReservedBytes + subScheduleReservedBytes
 })
+
+onSharedBudgetChange = () => {
+  episodeCache.trimToBudget()
+}
+
+export function getCacheMemoryStats(): CacheMemoryStats {
+  const mappingsBytes = mappingsCache.getByteLength()
+  const subScheduleBytes = subScheduleCache.getByteLength()
+  const episodeStats = episodeCache.getStats()
+  const totalBytes = mappingsBytes + subScheduleBytes + episodeStats.usedBytes
+  return {
+    maxBytes: CACHE_MAX_BYTES,
+    maxMb: Number((CACHE_MAX_BYTES / (1024 * 1024)).toFixed(2)),
+    mappingsBytes,
+    subScheduleBytes,
+    episodeBytes: episodeStats.usedBytes,
+    totalBytes,
+    remainingBytes: Math.max(0, CACHE_MAX_BYTES - totalBytes),
+    episodeEntryCount: episodeStats.entryCount,
+    episodeKeyCount: episodeStats.keyCount
+  }
+}
 
 export function setCacheStore(store: CacheStore): void {
   mappingsCache.setStore(store)
