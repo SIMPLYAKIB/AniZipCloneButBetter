@@ -1,239 +1,161 @@
-# Mappings
+# anime-mappings-api
 
-A clean, automated anime ID and season mapping JSON dataset created and maintained by **SIMPLYAKIB**.
+A fast, standalone, zero-UI HTTP server created and maintained by **SIMPLYAKIB** that exposes **only** the `/mappings` endpoint with episode-by-episode mappings and metadata.
 
-It combines multiple upstream anime mapping databases in priority order, fills missing fields step-by-step, resolves missing anime types via AniList and MyAnimeList APIs with full local caching, and saves the unified dataset to `data/mappings.json` along with tracking stats and missing IDs in `data/tracks.json`.
-
-## What We Used (`data/mappings.json` & `data/tracks.json`)
-
-The worker fetches and merges these sources in order (each source fills only missing fields and adds any newly discovered entries):
-
-1. **[AniBridge Mappings](https://github.com/anibridge/anibridge-mappings)** (`mappings.json` latest release) — Primary IDs (`AniList`, `MAL`, `AniDB`, `IMDb`, `TMDB`, `TVDB`) and exact TVDB/TMDB season episode ranges (`start` / `end`).
-2. **[Fribb Anime Lists](https://github.com/Fribb/anime-lists)** (`anime-list-full.json`) — Fills missing IDs (`Kitsu`, `Simkl`, `Anime-Planet`, `AniSearch`, `LiveChart`, `AnimeNewsNetwork`, `AnimeCountdown`, etc.), `Type`, and season/episode-offset ranges (`Tvdb_Season` / `Tmdb_Season`).
-3. **[nattadasu AnimeAPI](https://github.com/nattadasu/animeApi)** (`animeapi.json`) — Fills remaining missing IDs and creates entries for any additional anime not yet present.
-4. **[kawaiioverflow ARM](https://github.com/kawaiioverflow/arm)** (`arm.json`) — Fills remaining missing `Anilist_Id` and `MyAnimeList_Id` values (and creates entries for any missing AniList/MAL anime).
-5. **Format Lookup Fallback (Cached)**:
-   - Checks the existing `data/mappings.json` (or raw GitHub URL fallback) first and **skips** API lookups for any entry that already has a `Type`.
-   - **[AniList GraphQL API](https://anilist.co)** — Resolves missing `Type` in batches of 50 IDs (up to 30 requests/minute with smart rate-limit handling).
-   - **[MyAnimeList API v2](https://myanimelist.net)** — Resolves any remaining missing `Type` at 5 parallel lookups every 2 seconds within a 1-minute window.
-6. **Whole-Entry Update & Tracks Report**:
-   - Compares every anime entry across all fields (IDs, `Type`, `Tvdb_Season`, `Tmdb_Season`). If even a single field changed, the whole entry is replaced with the fresh data (keeping its permanent `Id`) and `lastUpdated` is updated.
-   - Generates `data/tracks.json` with `Entry`, `Missing_Entry`, and `Missings_Id` (using our permanent `Id` numbers, without `lastUpdated`).
-
-The files are updated automatically via GitHub Actions (`workflow_dispatch`) and are **only rewritten/committed when data actually changes**.
-
----
-
-## How to Use
-
-You can fetch `data/mappings.json` and `data/tracks.json` directly from the GitHub Raw URLs:
+All anime IDs and season-to-episode mappings come **only** from **[SIMPLYAKIB/Mappings](https://github.com/SIMPLYAKIB/Mappings)**:
 
 ```text
-https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/main/data/mappings.json
-https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/main/data/tracks.json
+https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/refs/heads/main/data/mappings.json
 ```
 
-### Quick JavaScript Example
+Airing schedule cache expiry uses **[SIMPLYAKIB/AnimeSchedules](https://github.com/SIMPLYAKIB/AnimeSchedules)**:
 
-```js
-const res = await fetch('https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/main/data/mappings.json')
-const mappings = await res.json()
-
-// The last item in the array is { lastUpdated: <unix_seconds> }
-const entries = mappings.filter(item => !('lastUpdated' in item))
-const naruto = entries.find(item => item.Anilist_Id === 20)
-console.log(naruto)
+```text
+https://raw.githubusercontent.com/SIMPLYAKIB/AnimeSchedules/refs/heads/main/data/sub.json
 ```
 
-### JSON Format
+No local `data/` folder is used. Everything is fetched remotely and cached in memory inside `anime-mappings-api/cache.ts`.
 
-- `Id` is a sequential number (`1`, `2`, `3`, ...).
-- Missing IDs and fields are kept as `null` (never omitted, except season fields on movies).
-- `Type` is always normalized to one of:
-  `Tv Show`, `Special`, `Tv Short`, `OVA`, `ONA`, `Music`, `Movie`, or `null`.
-- `Tvdb_Season` and `Tmdb_Season` map each season number to `{ "start": number | null, "end": number | null }`, or `null` if no season mapping exists.
-- For **`"Type": "Movie"`**, `Tvdb_Season` and `Tmdb_Season` are **not included** at all.
-- The final item in the array is `{ "lastUpdated": <unix_seconds> }`.
+---
 
-**TV Show Example:**
+## Response Format
+
+- Returns **only** the episode map directly (`{ "1": { ... }, "2": { ... } }`) — no wrapper object (`titles`, `episodes`, `episodeCount`, `specialCount`, `images`, `mappings`).
+- Every episode (for both TV shows and movies) contains the exact same 13 PascalCase fields in this order (unavailable fields stay `null`):
+  - `TvdbSeason`
+  - `TvdbEpisode`
+  - `TmdbSeason`
+  - `TmdbEpisode`
+  - `AbsoluteEpisode`
+  - `Title`
+  - `AirDate`
+  - `Runtime`
+  - `Overview`
+  - `Image`
+  - `Episode`
+  - `AnidbEid`
+  - `Rating`
+- `Title` contains localized language names and removes any `null` or empty language keys.
+- **Movies** always return only episode `"1"` with the movie's title, air date, runtime, overview, image, and rating.
+- No `S1`/`S2` keys and no unaired/future episodes are included.
+- Shows with continuous TMDB episode numbering across seasons (for example, One Piece Season 2 starting at episode `62`) keep the real TMDB episode number (`62`, `63`, ...) instead of resetting to `1`.
+- `AbsoluteEpisode` counts main episodes (`1, 2, 3, ...`) and skips Season 0 specials — except when the anime itself has `Type: "Special"`, in which case all of its episodes are counted sequentially.
+
+### Example Episode Response
 
 ```json
-[
-  {
-    "Id": 1,
-    "Anilist_Id": 20,
-    "MyAnimeList_Id": 20,
-    "AniDb_Id": 239,
-    "Kitsu_Id": 11,
-    "Tmdb_Id": 46260,
-    "Tvdb_Id": 78857,
-    "Imdb_Id": "tt0409591",
-    "Simkl_Id": 39508,
-    "AnimePlanet_Id": "naruto",
-    "AniSearch_Id": 2788,
-    "LiveChart_Id": 3592,
-    "AnimeNewsNetwork_Id": 1825,
-    "AnimeCountdown_Id": 39508,
-    "Type": "Tv Show",
-    "Tvdb_Season": {
-      "1": { "start": 1, "end": 35 },
-      "2": { "start": 1, "end": 48 }
+{
+  "1": {
+    "TvdbSeason": 1,
+    "TvdbEpisode": 1,
+    "TmdbSeason": 1,
+    "TmdbEpisode": 1,
+    "AbsoluteEpisode": 1,
+    "Title": {
+      "en": "Chi Awakens",
+      "ja": "ちぃ 目覚める"
     },
-    "Tmdb_Season": {
-      "1": { "start": 1, "end": 52 },
-      "2": { "start": 53, "end": 104 }
-    }
-  },
-  {
-    "lastUpdated": 1766320000
+    "AirDate": "2002-04-02",
+    "Runtime": 30,
+    "Overview": "Hideki has moved to the city from the country...",
+    "Image": "https://artworks.thetvdb.com/banners/episodes/72070/71885.jpg",
+    "Episode": "1",
+    "AnidbEid": 34,
+    "Rating": "7.50"
   }
-]
-```
-
-**Movie Example (`Tvdb_Season` and `Tmdb_Season` omitted):**
-
-```json
-{
-  "Id": 2,
-  "Anilist_Id": 164,
-  "MyAnimeList_Id": 164,
-  "AniDb_Id": 7,
-  "Kitsu_Id": 142,
-  "Tmdb_Id": 128,
-  "Tvdb_Id": null,
-  "Imdb_Id": "tt0119698",
-  "Simkl_Id": 36228,
-  "AnimePlanet_Id": "princess-mononoke",
-  "AniSearch_Id": 3320,
-  "LiveChart_Id": 3081,
-  "AnimeNewsNetwork_Id": 197,
-  "AnimeCountdown_Id": 36228,
-  "Type": "Movie"
 }
 ```
 
-**Tracking Report Example (`data/tracks.json` — no `lastUpdated`):**
+### Metadata Sources & Fallback Order
 
-```json
-{
-  "Entry": {
-    "Total": 38979,
-    "Anilist_Id": 22746,
-    "MyAnimeList_Id": 34621,
-    "AniDb_Id": 16500,
-    "Kitsu_Id": 22510,
-    "Tmdb_Id": 15200,
-    "Tvdb_Id": 14800,
-    "Imdb_Id": 12000,
-    "Simkl_Id": 14771,
-    "AnimePlanet_Id": 26959,
-    "AniSearch_Id": 21415,
-    "LiveChart_Id": 12538,
-    "AnimeNewsNetwork_Id": 12843,
-    "AnimeCountdown_Id": 14771,
-    "Tvdb_Season": 13500,
-    "Tmdb_Season": 14000,
-    "Type": {
-      "Tv Show": 7500,
-      "Special": 2500,
-      "Tv Short": 1200,
-      "OVA": 4200,
-      "ONA": 3800,
-      "Music": 2100,
-      "Movie": 4500,
-      "Unknown": 100
-    }
-  },
-  "Missing_Entry": {
-    "Anilist_Id": 16233,
-    "MyAnimeList_Id": 4358,
-    "AniDb_Id": 22479,
-    "Kitsu_Id": 16469,
-    "Tmdb_Id": 23779,
-    "Tvdb_Id": 24179,
-    "Imdb_Id": 26979,
-    "Simkl_Id": 24208,
-    "AnimePlanet_Id": 12020,
-    "AniSearch_Id": 17564,
-    "LiveChart_Id": 26441,
-    "AnimeNewsNetwork_Id": 26136,
-    "AnimeCountdown_Id": 24208,
-    "Type": 100,
-    "Tvdb_Season": 20979,
-    "Tmdb_Season": 20479
-  },
-  "Missings_Id": {
-    "Anilist_Id": "22747-22750, 22755, ...",
-    "MyAnimeList_Id": "15, 42-45, ...",
-    "Type": "102, 504-506, ...",
-    "Tvdb_Season": "3, 9-12, ...",
-    "Tmdb_Season": "4-7, 12, ..."
-  }
-}
+- **IDs & season mappings**: Only `SIMPLYAKIB/Mappings` (`data/mappings.json`).
+- **Movies**: Always use TMDB (never TVDB).
+- **Missing `Tvdb_Id`**: Always uses TMDB.
+- **TV shows**: Fetch from TVDB first and automatically fall back to TMDB if TVDB returns nothing or is missing fields (when `Tmdb_Id` and `TMDB_API_KEY` are set), filling any remaining missing details from `ani.zip`, Kitsu, TVMaze, and AniList.
+
+---
+
+## How Caching Works (`anime-mappings-api/cache.ts`)
+
+All cache logic lives inside `anime-mappings-api/cache.ts` behind replaceable store interfaces (`CacheStore`, `SubScheduleStore`, `EpisodeCacheStore`) so storage can be swapped later (memory, file, Redis, KV, etc.).
+
+1. **Mappings cache (`mappingsCache`)**
+   - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day**.
+   - **Auto-detects all ID fields** in exact order up to right before `Tvdb_Season`, so newly added IDs are picked up automatically (including all 24 current IDs: `Id`, `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`).
+   - Replaces the entire cache atomically when empty, expired after 1 day, or when a requested ID or parameter is not found.
+2. **Sub schedule cache (`subScheduleCache`)**
+   - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes**, indexed by AniList `id`.
+3. **Episode cache (`episodeCache`)**
+   - Caches formatted episode maps for **1 day** by default so repeated lookups avoid calling TVDB or TMDB.
+   - If the anime's AniList ID is found in `sub.json`, ignores past episodes, picks the **first future** episode, and if the remaining time is **less than 24 hours** (for example `7h 30m`), caches for that exact remaining time instead of 24 hours.
+   - **No raw URL caching** — full request URLs are never saved as cache keys.
+   - **Strict 18-field allowlist** — only these ID fields may be saved as episode cache keys (no extra fields saved):
+     `anilist_id`, `myanimelist_id`, `anidb_id`, `kitsu_id`, `simkl_id`, `animeplanet_id`, `anisearch_id`, `livechart_id`, `animenewsnetwork_id`, `animecountdown_id`, `annict_id`, `shoboi_id`, `notify_id`, `hikka_id`, `kaize_id`, `nautiljon_id`, `silveryasha_id`, `otakotaku_id`.
+- Every HTTP response sends `Cache-Control: no-store` so browsers and proxies always follow the server's dynamic expiry.
+
+---
+
+## How to Run
+
+### From Repository Root
+
+```bash
+npm install
+npm run dev     # runs anime-mappings-api/server.ts on port 3000
+npm run build   # compiles TypeScript into anime-mappings-api/dist
+npm start       # runs the compiled server
+```
+
+### Standalone (`anime-mappings-api/` Folder)
+
+```bash
+cd anime-mappings-api
+npm install
+npm run build
+npm start
+```
+
+Optional environment variables (`PORT`, `MAPPINGS_URL`, `SUB_SCHEDULE_URL`, `TVDB_API_KEY`, `TMDB_API_KEY`) are listed in `anime-mappings-api/.env.example`.
+
+To run unit tests:
+
+```bash
+npx tsx --test anime-mappings-api/cache.test.ts anime-mappings-api/formatter.test.ts
 ```
 
 ---
 
-## How to Set Up Your Own Copy
+## API Usage
 
-### 1. Fork or Copy This Repository
-Fork `SIMPLYAKIB/Mappings` to your GitHub account. You **must** keep the `LICENSE` file (GPL-3.0) and give credit to **SIMPLYAKIB** (see [License & Rules](#license--rules) below).
+Only `GET /mappings` is exposed. All other routes (including `/` and `/api/*`) return `404`. Comma-separated multi-ID lookups are also supported (for example `/mappings?anilist=1,59`).
 
-### 2. Add Your Repository Secrets
-1. Go to [MyAnimeList API Settings](https://myanimelist.net/apiconfig) and create an app to get a **Client ID**.
-2. In your GitHub repository, go to **Settings → Secrets and variables → Actions → New repository secret**.
-3. Add:
-   - **`MYANIMELIST_TOKEN`** *(Required)* — Your MyAnimeList API v2 Client ID (`X-MAL-CLIENT-ID`) or Bearer token.
-   - **`ANILIST_TOKEN`** *(Optional)* — Optional AniList API token if you choose to provide one.
-
-### 3. Set Up External Dispatch (Every 4 Hours)
-The `.github/workflows/update-mappings.yaml` workflow uses `workflow_dispatch` so you can trigger it reliably every **4 hours** using an external cron service like **[cron-job.org](https://cron-job.org)** (free).
-
-#### a. Create a GitHub Token
-1. Go to **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
-2. Select **Only select repositories** → pick your forked repository.
-3. Under **Repository permissions**, set **Actions** to **Read and write** *(leave everything else as No access)*.
-4. Generate and copy the token (starts with `github_pat_...`).
-
-#### b. Create the Cron Job on cron-job.org
-1. Log in to [cron-job.org](https://cron-job.org) and click **Create cronjob**.
-2. **Common** tab:
-   - **Title:** `Update Mappings`
-   - **URL:**
-     ```text
-     https://api.github.com/repos/YOUR_USERNAME/YOUR_REPO/actions/workflows/update-mappings.yaml/dispatches
-     ```
-     *(Replace `YOUR_USERNAME` and `YOUR_REPO` with your own.)*
-   - **Execution schedule:** Set to **every 4 hours**.
-3. **Advanced** tab:
-   - **Request method:** `POST`
-   - **Headers:**
-
-     | Key | Value |
-     |---|---|
-     | `Accept` | `application/vnd.github+json` |
-     | `Authorization` | `Bearer YOUR_GITHUB_TOKEN` |
-     | `Content-Type` | `application/json` |
-     | `X-GitHub-Api-Version` | `2022-11-28` |
-     | `User-Agent` | `cron-job-org` |
-
-   - **Request body:**
-     ```json
-     {"ref":"main"}
-     ```
-4. Click **TEST RUN** (`204 No Content` means it triggered successfully), then click **CREATE**.
-
-### 4. Local Commands (Optional)
-
-```bash
-pnpm install
-MYANIMELIST_TOKEN=your_mal_token pnpm run update-mappings
-```
-
-To serve `data/mappings.json` locally on port `3000`:
-
-```bash
-pnpm start
+```text
+GET /mappings?anilist=1
+GET /mappings?anilist_id=59
+GET /mappings?anilist=1,59
+GET /mappings?mal=20
+GET /mappings?anidb=15274
+GET /mappings?tvdb=76885
+GET /mappings?tmdb=30991
+GET /mappings?kitsu=1
+GET /mappings?imdb=tt0213338
+GET /mappings?simkl=37089
+GET /mappings?animeplanet=cowboy-bebop
+GET /mappings?anisearch=1572
+GET /mappings?livechart=3418
+GET /mappings?animenewsnetwork=13
+GET /mappings?animecountdown=37089
+GET /mappings?annict=360
+GET /mappings?trakt=30857
+GET /mappings?shoboi=538
+GET /mappings?notify=Tk3ccKimg
+GET /mappings?hikka=cowboy-bebop-d572ee
+GET /mappings?kaize=265
+GET /mappings?nautiljon=...
+GET /mappings?silveryasha=2652
+GET /mappings?otakotaku=1149
+GET /mappings?letterboxd=...
+GET /mappings?id=1
 ```
 
 ---
@@ -241,18 +163,8 @@ pnpm start
 ## Credits
 
 - **Creator & Maintainer:** **SIMPLYAKIB**
-- **Workflow & API Mapping Sources:**
-  - **[cplieger/animap](https://github.com/cplieger/animap)** — Ordered TVDB episode and split-part mapping (`Tvdb_Season` & `replica-anizip`)
-  - **[Anime-Lists/anime-lists](https://github.com/Anime-Lists/anime-lists)** — XML `<mapping-list>` rules and TMDB season/episode mapping (`Tmdb_Season` & `replica-anizip`)
-  - **[Fribb Anime Lists](https://github.com/Fribb/anime-lists)** — Cross-platform IDs (MAL, AniList, AniDB, Kitsu, TVDB, TMDB, IMDb, Simkl, Anime-Planet, AniSearch, LiveChart, AnimeNewsNetwork, AnimeCountdown)
-  - **[nattadasu AnimeAPI](https://github.com/nattadasu/animeApi)** — Additional cross-platform ID lookup and backfill
-  - **[kawaiioverflow ARM](https://github.com/kawaiioverflow/arm)** — AniList ↔ MyAnimeList ID bridge
-  - **[AniBridge Mappings](https://github.com/anibridge/anibridge-mappings)** — Base IDs and lowest-priority fallback mapping
-- **Metadata & Reference APIs:**
-  - **[AniList](https://anilist.co)** — GraphQL API for titles, format/type, episode counts, cover/banner art, and adult flag
-  - **[MyAnimeList](https://myanimelist.net)** — API v2 fallback for missing anime types
-  - **[TheTVDB](https://thetvdb.com)** — API v4 for episode titles, air dates, runtimes, overviews, and artwork (`replica-anizip`)
-  - **[ani.zip](https://ani.zip)** — Reference JSON format compatibility for the `replica-anizip` `/api/mappings` endpoint
+- **Mappings Dataset:** **[SIMPLYAKIB/Mappings](https://github.com/SIMPLYAKIB/Mappings)**
+- **Airing Schedule TTL:** **[SIMPLYAKIB/AnimeSchedules](https://github.com/SIMPLYAKIB/AnimeSchedules)**
 
 ---
 
@@ -260,10 +172,10 @@ pnpm start
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for the full text.
 
-If you fork, copy, modify, or use this project for your own repository or app, you **must** follow these rules:
+If you fork, copy, modify, or use this project:
 
-- **Keep the same license (GPL-3.0):** You cannot remove the `LICENSE` file or switch the project (or modified versions of it) to a different/closed license.
-- **Give credit:** Keep credit to **SIMPLYAKIB** and preserve the original copyright and license notices.
-- **Share source code (Copyleft):** If you distribute or publish a modified version, you must make its complete source code publicly available under GPL-3.0.
-- **State your changes:** Clearly note what changes you made compared to the original version.
-- **No warranty:** This software is provided "as is", without any warranty or liability.
+- **Keep the same license (GPL-3.0)** and preserve the `LICENSE` file.
+- **Give credit** to **SIMPLYAKIB** and keep the original copyright notices.
+- **Share source code (Copyleft)** for any distributed or modified versions under GPL-3.0.
+- **State your changes** clearly compared to the original version.
+- **No warranty:** Provided "as is", without any warranty or liability.
