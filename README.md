@@ -1,8 +1,8 @@
 # anime-mappings-api
 
-A fast, standalone, zero-UI HTTP server created and maintained by **SIMPLYAKIB** that exposes **only** the `/mappings` endpoint with episode-by-episode mappings and metadata.
+A fast, standalone, zero-UI HTTP server created and maintained by **SIMPLYAKIB** that serves episode-by-episode anime mappings and metadata through a single `/mappings` endpoint.
 
-All anime IDs and season-to-episode mappings come **only** from **[SIMPLYAKIB/Mappings](https://github.com/SIMPLYAKIB/Mappings)**:
+Anime IDs and season-to-episode mappings come from **[SIMPLYAKIB/Mappings](https://github.com/SIMPLYAKIB/Mappings)**:
 
 ```text
 https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/refs/heads/main/data/mappings.json
@@ -14,22 +14,22 @@ Airing schedule cache expiry uses **[SIMPLYAKIB/AnimeSchedules](https://github.c
 https://raw.githubusercontent.com/SIMPLYAKIB/AnimeSchedules/refs/heads/main/data/sub.json
 ```
 
-No local `data/` folder is used. Everything is fetched remotely and cached in memory inside `anime-mappings-api/cache.ts`.
+All datasets and cached responses are stored directly through `cache.ts` (behind replaceable store interfaces so memory storage can be swapped for disk, Redis, or KV if needed).
 
 ---
 
 ## Response Format
 
-Returns a JSON object with four top-level fields in this order: `titles`, `episodes`, `images`, and `mappings`.
+Every successful request returns a JSON object with four top-level fields in order: `titles`, `episodes`, `images`, and `mappings`.
 
-- **`titles`**: Localized show/movie titles (removes any `null` or empty language keys).
-- **`episodes`**: Sequential episode map (`{ "1": { ... }, "2": { ... } }`). Every episode (for both TV shows and movies) contains the exact same 13 PascalCase fields in this order (unavailable fields stay `null`):
+- **`titles`**: Localized show or movie titles (empty or null language keys are omitted).
+- **`episodes`**: Sequential episode map (`{ "1": { ... }, "2": { ... } }`). Every episode contains 13 PascalCase fields in this order (unavailable values are `null`):
   - `TvdbSeason`
   - `TvdbEpisode`
   - `TmdbSeason`
   - `TmdbEpisode`
   - `AbsoluteEpisode`
-  - `Title` (localized language strings, no `null`/empty keys)
+  - `Title` (localized language strings, empty or null keys omitted)
   - `AirDate`
   - `Runtime`
   - `Overview`
@@ -38,11 +38,11 @@ Returns a JSON object with four top-level fields in this order: `titles`, `episo
   - `AnidbEid`
   - `Rating`
 - **`images`**: Array of artwork objects (`{ "coverType": "...", "url": "..." }`).
-- **`mappings`**: All tracker IDs from `SIMPLYAKIB/Mappings` (never the internal row `id`), plus any future IDs added before `Tvdb_Season`, with **`type` placed last**.
-- **Movies** always return only episode `"1"` inside `episodes` with the movie's title, air date, runtime, overview, image, and rating.
-- No `S1`/`S2` keys and no unaired/future episodes are included.
-- Shows with continuous TMDB episode numbering across seasons (for example, One Piece Season 2 starting at episode `62`) keep the real TMDB episode number (`62`, `63`, ...) instead of resetting to `1`.
-- `AbsoluteEpisode` counts main episodes (`1, 2, 3, ...`) and skips Season 0 specials — except when the anime itself has `Type: "Special"`, in which case all of its episodes are counted sequentially.
+- **`mappings`**: Tracker IDs from `SIMPLYAKIB/Mappings`, with `type` placed at the end.
+- **Movies** return episode `"1"` inside `episodes` with the movie's title, air date, runtime, overview, image, and rating.
+- Only aired episodes are included; season wrapper keys like `S1`/`S2` are excluded.
+- Shows that use continuous TMDB episode numbering across seasons (such as One Piece Season 2 starting at episode `62`) preserve the exact TMDB episode number.
+- `AbsoluteEpisode` counts main episodes (`1, 2, 3, ...`) and skips Season 0 specials, except for anime whose `Type` is `"Special"`, which are numbered sequentially.
 
 ### Example Response
 
@@ -114,67 +114,65 @@ Returns a JSON object with four top-level fields in this order: `titles`, `episo
 
 ### Metadata Sources & Fallback Order
 
-- **IDs & season mappings**: Only `SIMPLYAKIB/Mappings` (`data/mappings.json`).
-- **Movies**: Always use TMDB (never TVDB).
-- **Missing `Tvdb_Id`**: Always uses TMDB.
-- **TV shows**: Fetch from TVDB first and automatically fall back to TMDB if TVDB returns nothing or is missing fields (when `Tmdb_Id` and `TMDB_API_KEY` are set), filling any remaining missing details from `ani.zip`, Kitsu, TVMaze, and AniList.
+- **IDs & season ranges**: `SIMPLYAKIB/Mappings` (`data/mappings.json`).
+- **Movies**: Use TMDB for episode/movie metadata.
+- **Entries without `Tvdb_Id`**: Use TMDB.
+- **TV shows**: Fetch from TVDB first and fall back to TMDB when TVDB returns empty or partial data (when `Tmdb_Id` and `TMDB_API_KEY` are configured), enriching remaining missing fields from `ani.zip`, Kitsu, TVMaze, and AniList.
 
 ---
 
-## How Caching Works (`anime-mappings-api/cache.ts`)
+## Caching (`cache.ts`)
 
-All cache logic lives inside `anime-mappings-api/cache.ts` behind replaceable store interfaces (`CacheStore`, `SubScheduleStore`, `EpisodeCacheStore`) so storage can be swapped later (memory, file, Redis, KV, etc.).
+All caching is handled inside `cache.ts` through replaceable store adapters (`CacheStore`, `SubScheduleStore`, `EpisodeCacheStore`).
 
 1. **Mappings cache (`mappingsCache`)**
    - Caches the `SIMPLYAKIB/Mappings` dataset for **1 day**.
-   - **Auto-detects all tracker ID fields** in exact order up to right before `Tvdb_Season` (excluding internal row `Id`), so newly added IDs are picked up automatically (all 23 current tracker IDs: `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`).
-   - Replaces the entire cache atomically when empty, expired after 1 day, or when a requested ID or parameter is not found.
+   - Automatically detects every tracker ID field in repository order up to right before `Tvdb_Season`:
+     `Anilist_Id`, `MyAnimeList_Id`, `AniDb_Id`, `Kitsu_Id`, `Tmdb_Id`, `Tvdb_Id`, `Imdb_Id`, `Simkl_Id`, `AnimePlanet_Id`, `AniSearch_Id`, `LiveChart_Id`, `AnimeNewsNetwork_Id`, `AnimeCountdown_Id`, `Annict_Id`, `Trakt_Id`, `Shoboi_Id`, `Notify_Id`, `Hikka_Id`, `Kaize_Id`, `Nautiljon_Id`, `SilverYasha_Id`, `Otakotaku_Id`, `Letterboxd_Id`.
+   - Replaces the entire cache atomically when empty, after 1 day, or when a requested ID is missing.
 2. **Sub schedule cache (`subScheduleCache`)**
    - Caches `SIMPLYAKIB/AnimeSchedules` `sub.json` for **30 minutes**, indexed by AniList `id`.
 3. **Episode cache (`episodeCache`)**
-   - Caches formatted responses for **1 day** by default so repeated lookups avoid calling TVDB or TMDB.
-   - Shares the same cached record across all allowlisted tracker IDs of the same anime (for example, requesting `?anilist=21` also gives an instant cache hit for `?mal=21` and `?anidb=69`).
-   - If the anime's AniList ID is found in `sub.json`, ignores past episodes, picks the **first future** episode, and if the remaining time is **less than 24 hours** (for example `7h 30m`), caches for that exact remaining time instead of 24 hours.
-   - **No raw URL caching** — full request URLs are never saved as cache keys.
-   - **Strict 18-field allowlist** — only these ID fields may be saved as episode cache keys (no extra fields saved):
+   - Caches formatted responses for **1 day** by default so repeated lookups skip external metadata calls.
+   - Shares the same cached entry across all allowlisted tracker IDs belonging to the same anime (for example, a lookup by `anilist=21` serves instant cache hits for `mal=21` and `anidb=69`).
+   - When the anime's AniList ID appears in `sub.json`, past episodes are ignored and the first future episode is checked; if it airs in less than 24 hours, the response is cached for that exact remaining time.
+   - Raw request URLs are never used as cache keys.
+   - Cache keys are restricted to these 18 tracker ID fields:
      `anilist_id`, `myanimelist_id`, `anidb_id`, `kitsu_id`, `simkl_id`, `animeplanet_id`, `anisearch_id`, `livechart_id`, `animenewsnetwork_id`, `animecountdown_id`, `annict_id`, `shoboi_id`, `notify_id`, `hikka_id`, `kaize_id`, `nautiljon_id`, `silveryasha_id`, `otakotaku_id`.
-- Every HTTP response sends `Cache-Control: no-store` so browsers and proxies always follow the server's dynamic expiry.
+- Every HTTP response sends `Cache-Control: no-store` so clients respect the server's cache expiry.
 
 ---
 
-## How to Run
+## Project Structure
 
-### From Repository Root
+```text
+server.ts          # HTTP server exposing GET /mappings
+cache.ts           # Mappings, sub schedule, and episode caches
+formatter.ts       # Response builder and episode mapping rules
+metadata.ts        # Parallel metadata fetcher
+tsconfig.json      # TypeScript build configuration
+package.json       # Scripts and dependencies
+.env.example       # Optional environment variables
+```
+
+---
+
+## Setup & Commands
 
 ```bash
 npm install
-npm run dev     # runs anime-mappings-api/server.ts on port 3000
-npm run build   # compiles TypeScript into anime-mappings-api/dist
-npm start       # runs the compiled server
+npm run dev     # start server on port 3000 with tsx
+npm run build   # compile TypeScript to dist/
+npm start       # run compiled dist/server.js
 ```
 
-### Standalone (`anime-mappings-api/` Folder)
-
-```bash
-cd anime-mappings-api
-npm install
-npm run build
-npm start
-```
-
-Optional environment variables (`PORT`, `MAPPINGS_URL`, `SUB_SCHEDULE_URL`, `TVDB_API_KEY`, `TMDB_API_KEY`) are listed in `anime-mappings-api/.env.example`.
-
-To run unit tests:
-
-```bash
-npx tsx --test anime-mappings-api/cache.test.ts anime-mappings-api/formatter.test.ts
-```
+Optional environment variables (`PORT`, `MAPPINGS_URL`, `SUB_SCHEDULE_URL`, `TVDB_API_KEY`, `TMDB_API_KEY`) are documented in `.env.example`.
 
 ---
 
 ## API Usage
 
-Only `GET /mappings` is exposed. All other routes (including `/` and `/api/*`) return `404`. `?id=...` is **not** allowed (it is not a tracker ID). Comma-separated multi-ID lookups are also supported (for example `/mappings?anilist=1,59`).
+Only `GET /mappings` is exposed. All other routes return `404`. Comma-separated multi-ID lookups are supported (for example `/mappings?anilist=1,59`).
 
 ```text
 GET /mappings?anilist=1
