@@ -18,9 +18,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "tsx replica-anizip/server.ts",
-    "build": "tsc -p replica-anizip/tsconfig.json",
-    "start": "node replica-anizip/dist/server.js",
+    "dev": "tsx anime-mappings-api/server.ts",
+    "build": "tsc -p anime-mappings-api/tsconfig.json",
+    "start": "node anime-mappings-api/dist/server.js",
     "update-mappings": "node update-mappings.js"
   },
   "keywords": ["anime", "schedule", "episode-feed", "dub", "sub", "hentai", "automation"],

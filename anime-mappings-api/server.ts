@@ -1,15 +1,17 @@
 /**
- * Standalone HTTP server for replica-anizip.
+ * Standalone HTTP server for anime-mappings-api.
  * Serves ONLY `/mappings?<id_param>=<value>` with NO UI and NO other API endpoints.
- * Powered solely by cache.ts -> https://raw.githubusercontent.com/SIMPLYAKIB/Mappings/refs/heads/main/data/mappings.json
+ * Powered solely by cache.ts -> SIMPLYAKIB/Mappings + SIMPLYAKIB/AnimeSchedules `sub.json`.
  */
 
 import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import {
-  QUERY_PARAM_TO_FIELD,
   SUPPORTED_QUERY_PARAMS,
+  computeEpisodeCacheTtlDetails,
+  episodeCache,
   lookupMappings,
   mappingsCache,
+  subScheduleCache,
   type MappingEntry
 } from './cache.js'
 import { formatAniZipEntry, type AniZipFormattedOutput } from './formatter.js'
@@ -40,20 +42,42 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, headOnl
   res.end(body)
 }
 
-function findQueryParam(searchParams: URLSearchParams): { key: string; value: string } | null {
+function findQueryParam(
+  searchParams: URLSearchParams,
+  queryParamToField: Record<string, string>
+): { key: string; value: string } | null {
   for (const [rawKey, rawValue] of searchParams.entries()) {
     const key = rawKey.trim().toLowerCase()
     const value = rawValue.trim()
-    if (key in QUERY_PARAM_TO_FIELD && value.length > 0) {
+    if (key in queryParamToField && value.length > 0) {
       return { key, value }
     }
   }
   return null
 }
 
-async function formatEntryLive(entry: MappingEntry): Promise<AniZipFormattedOutput> {
+async function formatEntryWithCache(entry: MappingEntry): Promise<AniZipFormattedOutput> {
+  const cached = episodeCache.getCachedEpisodesForEntry(entry)
+  if (cached) {
+    return cached as AniZipFormattedOutput
+  }
+
   const metadata = await fetchLiveMetadata(entry)
-  return formatAniZipEntry(entry, metadata)
+  const formatted = formatAniZipEntry(entry, metadata)
+
+  const subSnapshot = await subScheduleCache
+    .ensureFreshCache()
+    .then(r => r.snapshot)
+    .catch(() => null)
+
+  const { ttlMs, nextAiringAt } = computeEpisodeCacheTtlDetails(
+    entry.Anilist_Id,
+    subSnapshot,
+    Date.now()
+  )
+  episodeCache.setCachedEpisodesForEntry(entry, formatted, ttlMs, nextAiringAt)
+
+  return formatted
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -85,7 +109,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return
   }
 
-  const matched = findQueryParam(requestUrl.searchParams)
+  let queryParamToField: Record<string, string>
+  let supportedParams: string[]
+  try {
+    const { snapshot } = await mappingsCache.ensureFreshCache()
+    queryParamToField = snapshot.queryParamToField
+    supportedParams = snapshot.supportedQueryParams
+  } catch {
+    queryParamToField = Object.fromEntries(SUPPORTED_QUERY_PARAMS.map(p => [p, p]))
+    supportedParams = SUPPORTED_QUERY_PARAMS
+  }
+
+  const matched = findQueryParam(requestUrl.searchParams, queryParamToField)
   if (!matched) {
     sendJson(
       res,
@@ -93,7 +128,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       {
         error: 'Missing or unsupported ID query parameter',
         example: '/mappings?anilist=1',
-        supportedParams: SUPPORTED_QUERY_PARAMS
+        supportedParams
       },
       method === 'HEAD'
     )
@@ -115,7 +150,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
 
     if (!result.isMulti) {
-      const formatted = await formatEntryLive(result.data as MappingEntry)
+      const formatted = await formatEntryWithCache(result.data as MappingEntry)
       sendJson(res, 200, formatted, method === 'HEAD')
       return
     }
@@ -124,7 +159,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const pairs = await Promise.all(
       Object.entries(rawMap).map(async ([id, entry]) => {
         if (!entry) return [id, null] as const
-        return [id, await formatEntryLive(entry)] as const
+        return [id, await formatEntryWithCache(entry)] as const
       })
     )
     const formattedMap: Record<string, AniZipFormattedOutput | null> = {}
@@ -151,16 +186,28 @@ const server = http.createServer((req, res) => {
 })
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`replica-anizip /mappings server listening on http://localhost:${PORT}`)
-  // Warm up the whole dataset cache immediately on boot so the first lookup is fast
-  mappingsCache
-    .ensureFreshCache()
-    .then(({ snapshot }) => {
-      console.log(
-        `[cache] Loaded ${snapshot.entries.length} entries from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
-      )
-    })
-    .catch(err => {
-      console.error('[cache] Initial warmup failed (will retry on first request):', err)
-    })
+  console.log(`anime-mappings-api /mappings server listening on http://localhost:${PORT}`)
+  // Warm up both the mappings dataset cache and the 30-min sub.json schedule cache on boot
+  Promise.all([
+    mappingsCache
+      .ensureFreshCache()
+      .then(({ snapshot }) => {
+        console.log(
+          `[cache] Loaded ${snapshot.entries.length} entries (${snapshot.idFields.length} ID fields) from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
+        )
+      })
+      .catch(err => {
+        console.error('[cache] Initial mappings warmup failed (will retry on first request):', err)
+      }),
+    subScheduleCache
+      .ensureFreshCache()
+      .then(({ snapshot }) => {
+        console.log(
+          `[cache] Loaded ${snapshot.byAnilistId.size} sub schedules from ${snapshot.sourceUrl} (expires ${new Date(snapshot.expiresAt).toISOString()})`
+        )
+      })
+      .catch(err => {
+        console.error('[cache] Initial sub schedule warmup failed (will retry on first request):', err)
+      })
+  ])
 })

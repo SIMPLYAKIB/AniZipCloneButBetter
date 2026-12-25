@@ -1,8 +1,8 @@
 {
-  "name": "replica-anizip",
+  "name": "anime-mappings-api",
   "version": "1.0.0",
   "type": "module",
-  "description": "Standalone fast /mappings API backed solely by SIMPLYAKIB/Mappings with a replaceable 7-day cache in cache.ts",
+  "description": "Standalone fast /mappings API backed by SIMPLYAKIB/Mappings with a 1-day mappings + episode cache and 30-minute sub.json airing schedule cache in cache.ts",
   "engines": {
     "node": ">=20"
   },

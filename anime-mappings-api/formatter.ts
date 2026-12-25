@@ -85,18 +85,7 @@ export interface MetadataSourcePlan {
   primaryProvider: 'tmdb' | 'tvdb' | 'none'
 }
 
-export interface AniZipFormattedOutput {
-  titles: Record<string, string>
-  episodes?: Record<string, FormattedEpisode>
-  episodeCount?: number
-  specialCount?: number
-  overview?: string | null
-  airDate?: string | null
-  runtime?: number | null
-  rating?: string | null
-  images: AnimeImage[]
-  mappings: Record<string, unknown>
-}
+export type AniZipFormattedOutput = Record<string, FormattedEpisode>
 
 interface ExpandedSlot {
   season: number
@@ -528,41 +517,113 @@ export function createEmptyMetadata(): LiveMetadata {
   }
 }
 
+function pickMovieImage(images: AnimeImage[]): string | null {
+  if (!Array.isArray(images) || images.length === 0) return null
+  const preferredOrder = ['Fanart', 'Banner', 'Poster']
+  for (const type of preferredOrder) {
+    const match = images.find(img => img?.coverType === type && img?.url)
+    if (match) return match.url
+  }
+  return images.find(img => img?.url)?.url ?? null
+}
+
+function buildFallbackSkeletons(metadata: LiveMetadata): EpisodeSkeleton[] {
+  const numericKeys = Array.from(metadata.episodesByKey.keys())
+    .filter(k => /^\d+$/.test(k) && Number(k) > 0)
+    .map(Number)
+    .sort((a, b) => a - b)
+
+  if (numericKeys.length > 0) {
+    return numericKeys.map(epNum => ({
+      episodeNumber: epNum,
+      episodeKey: String(epNum),
+      TvdbSeason: null,
+      TvdbEpisode: null,
+      TmdbSeason: null,
+      TmdbEpisode: null,
+      AbsoluteEpisode: epNum
+    }))
+  }
+
+  const anilistTotal = metadata.anilist?.episodes
+  if (typeof anilistTotal === 'number' && Number.isInteger(anilistTotal) && anilistTotal > 0) {
+    const capped = Math.min(anilistTotal, 5000)
+    return Array.from({ length: capped }, (_, idx) => {
+      const epNum = idx + 1
+      return {
+        episodeNumber: epNum,
+        episodeKey: String(epNum),
+        TvdbSeason: null,
+        TvdbEpisode: null,
+        TmdbSeason: null,
+        TmdbEpisode: null,
+        AbsoluteEpisode: epNum
+      }
+    })
+  }
+
+  return []
+}
+
+function cleanTitles(...sources: Array<Record<string, unknown> | undefined>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue
+    for (const [lang, value] of Object.entries(src)) {
+      if (typeof value !== 'string') continue
+      const trimmed = value.trim()
+      if (trimmed.length > 0) {
+        out[lang] = trimmed
+      }
+    }
+  }
+  return out
+}
+
+function mergeEpisodeField<T>(...values: Array<T | null | undefined>): T | null {
+  for (const value of values) {
+    if (value !== null && value !== undefined) return value
+  }
+  return null
+}
+
 /**
- * Formats a SIMPLYAKIB/Mappings entry + live uncached metadata into the exact requested shape:
- * - titles
- * - episodes (ONLY when Tvdb_Season or Tmdb_Season exists; NO S1/S2 keys; NO unaired episodes;
- *   field order: TvdbSeason, TvdbEpisode, TmdbSeason, TmdbEpisode, AbsoluteEpisode,
- *   Title, AirDate, Runtime, Overview, Image, Episode, AnidbEid, Rating)
- * - episodeCount / specialCount (when episodes exist)
- * - images
- * - mappings (ani.zip keys + all extra/future IDs)
+ * Formats a SIMPLYAKIB/Mappings entry + live uncached metadata directly into an episode map:
+ * `{ "1": { TvdbSeason, TvdbEpisode, TmdbSeason, TmdbEpisode, AbsoluteEpisode, Title, AirDate, Runtime, Overview, Image, Episode, AnidbEid, Rating }, ... }`
+ *
+ * - NO ani.zip wrapper (no top-level titles/episodes/episodeCount/specialCount/images/mappings).
+ * - Works identically for both movies (ONLY episode "1") and TV shows.
+ * - Unavailable coordinates stay `null` instead of being omitted.
+ * - Field fallback priority: TVDB -> TMDB -> byKey (ani.zip / Kitsu).
+ * - NO S1/S2 keys and NO unaired episodes.
  */
 export function formatAniZipEntry(
   entry: MappingEntry,
   metadata: LiveMetadata = createEmptyMetadata(),
   nowMs: number = Date.now()
 ): AniZipFormattedOutput {
-  const mappings = buildMappingsObject(entry)
-  const skeletons = buildEpisodeSkeletons(entry, metadata)
+  const isMovie = normalizeTypeForOutput(entry.Type) === 'MOVIE'
+  const mappedSkeletons = buildEpisodeSkeletons(entry, metadata)
 
-  // No season mapping exists (movies or unmapped entries): return ONLY details, no episodes!
-  if (!skeletons) {
-    const detailsOut: AniZipFormattedOutput = {
-      titles: metadata.titles,
-      ...(metadata.details?.overview !== undefined ? { overview: metadata.details.overview } : {}),
-      ...(metadata.details?.airDate !== undefined ? { airDate: metadata.details.airDate } : {}),
-      ...(metadata.details?.runtime !== undefined ? { runtime: metadata.details.runtime } : {}),
-      ...(metadata.details?.rating !== undefined ? { rating: metadata.details.rating } : {}),
-      images: metadata.images,
-      mappings
-    }
-    return detailsOut
+  let skeletons: EpisodeSkeleton[]
+  if (isMovie) {
+    const first = mappedSkeletons?.[0]
+    skeletons = [
+      {
+        episodeNumber: 1,
+        episodeKey: '1',
+        TvdbSeason: first ? first.TvdbSeason : null,
+        TvdbEpisode: first ? first.TvdbEpisode : null,
+        TmdbSeason: first ? first.TmdbSeason : null,
+        TmdbEpisode: first ? first.TmdbEpisode : null,
+        AbsoluteEpisode: 1
+      }
+    ]
+  } else {
+    skeletons = mappedSkeletons ?? buildFallbackSkeletons(metadata)
   }
 
-  const episodes: Record<string, FormattedEpisode> = {}
-  let episodeCount = 0
-  let specialCount = 0
+  const episodes: AniZipFormattedOutput = {}
 
   for (const slot of skeletons) {
     const tvdbCoord =
@@ -574,15 +635,36 @@ export function formatAniZipEntry(
         ? `${slot.TmdbSeason}:${slot.TmdbEpisode}`
         : null
 
-    const meta =
-      (tvdbCoord ? metadata.episodesByTvdbCoord.get(tvdbCoord) : undefined) ??
-      (tmdbCoord ? metadata.episodesByTmdbCoord.get(tmdbCoord) : undefined) ??
-      metadata.episodesByKey.get(slot.episodeKey) ??
-      {}
+    const tvdbMeta = tvdbCoord ? metadata.episodesByTvdbCoord.get(tvdbCoord) : undefined
+    const tmdbMeta = tmdbCoord ? metadata.episodesByTmdbCoord.get(tmdbCoord) : undefined
+    const keyMeta = metadata.episodesByKey.get(slot.episodeKey)
 
-    if (!hasEpisodeAired(slot.episodeNumber, meta.airDate ?? null, meta.airdate ?? null, metadata.anilist, nowMs)) {
+    const airDateCheck = mergeEpisodeField(
+      tvdbMeta?.airDate,
+      tmdbMeta?.airDate,
+      keyMeta?.airDate,
+      isMovie ? metadata.details?.airDate ?? metadata.anilist?.startDate : null
+    )
+    const anidbAirdateCheck = mergeEpisodeField(
+      tvdbMeta?.airdate,
+      tmdbMeta?.airdate,
+      keyMeta?.airdate
+    )
+
+    if (!hasEpisodeAired(slot.episodeNumber, airDateCheck, anidbAirdateCheck, metadata.anilist, nowMs)) {
       continue
     }
+
+    const epTitle = isMovie
+      ? cleanTitles(metadata.titles, keyMeta?.title, tmdbMeta?.title, tvdbMeta?.title)
+      : cleanTitles(keyMeta?.title, tmdbMeta?.title, tvdbMeta?.title)
+
+    const fallbackRating = isMovie
+      ? metadata.details?.rating ??
+        (typeof metadata.anilist?.averageScore === 'number'
+          ? (metadata.anilist.averageScore / 10).toFixed(2)
+          : null)
+      : null
 
     const formatted: FormattedEpisode = {
       TvdbSeason: slot.TvdbSeason,
@@ -590,29 +672,45 @@ export function formatAniZipEntry(
       TmdbSeason: slot.TmdbSeason,
       TmdbEpisode: slot.TmdbEpisode,
       AbsoluteEpisode: slot.AbsoluteEpisode,
-      Title: meta.title && Object.keys(meta.title).length > 0 ? meta.title : {},
-      AirDate: meta.airDate ?? meta.airdate ?? null,
-      Runtime: meta.runtime ?? meta.length ?? metadata.anilist?.duration ?? null,
-      Overview: meta.overview ?? meta.summary ?? null,
-      Image: meta.image ?? null,
+      Title: epTitle,
+      AirDate: mergeEpisodeField(airDateCheck, anidbAirdateCheck),
+      Runtime: mergeEpisodeField(
+        tvdbMeta?.runtime,
+        tvdbMeta?.length,
+        tmdbMeta?.runtime,
+        tmdbMeta?.length,
+        keyMeta?.runtime,
+        keyMeta?.length,
+        isMovie ? metadata.details?.runtime : null,
+        metadata.anilist?.duration
+      ),
+      Overview: mergeEpisodeField(
+        tvdbMeta?.overview,
+        tvdbMeta?.summary,
+        tmdbMeta?.overview,
+        tmdbMeta?.summary,
+        keyMeta?.overview,
+        keyMeta?.summary,
+        isMovie ? metadata.details?.overview ?? metadata.anilist?.description : null
+      ),
+      Image: mergeEpisodeField(
+        tvdbMeta?.image,
+        tmdbMeta?.image,
+        keyMeta?.image,
+        isMovie ? pickMovieImage(metadata.images) : null
+      ),
       Episode: slot.episodeKey,
-      AnidbEid: meta.anidbEid ?? null,
-      Rating: meta.rating ?? null
+      AnidbEid: mergeEpisodeField(tvdbMeta?.anidbEid, tmdbMeta?.anidbEid, keyMeta?.anidbEid),
+      Rating: mergeEpisodeField(
+        tvdbMeta?.rating,
+        tmdbMeta?.rating,
+        keyMeta?.rating,
+        fallbackRating
+      )
     }
 
     episodes[slot.episodeKey] = formatted
-    episodeCount++
-    if (slot.TvdbSeason === 0 || (slot.TvdbSeason === null && slot.TmdbSeason === 0)) {
-      specialCount++
-    }
   }
 
-  return {
-    titles: metadata.titles,
-    episodes,
-    episodeCount,
-    specialCount,
-    images: metadata.images,
-    mappings
-  }
+  return episodes
 }

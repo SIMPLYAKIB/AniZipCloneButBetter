@@ -1,7 +1,8 @@
 /**
- * Live, UN-CACHED metadata fetcher for replica-anizip.
+ * Live, UN-CACHED metadata fetcher for anime-mappings-api.
  *
  * Rules:
+ * - Fires all source, season, and page URLs concurrently in parallel so initial cold requests are fast.
  * - NEVER caches any per-URL or per-episode API response (every fetch uses `cache: 'no-store'`).
  * - IDs and season ranges ALWAYS come from cache.ts (SIMPLYAKIB/Mappings).
  * - Source priority:
@@ -202,10 +203,31 @@ async function fetchAniZipMetadata(entry: MappingEntry): Promise<{
 
 async function fetchTvMazeEpisodesByTvdb(tvdbId: number): Promise<Map<string, EpisodeMetadataPatch>> {
   const byCoord = new Map<string, EpisodeMetadataPatch>()
-  const show = await fetchJsonNoCache(`https://api.tvmaze.com/lookup/shows?thetvdb=${tvdbId}`)
-  if (!show?.id) return byCoord
+  let showId: string | null = null
 
-  const eps = await fetchJsonNoCache(`https://api.tvmaze.com/shows/${show.id}/episodes?specials=1`)
+  try {
+    // Use manual redirect to grab the TVMaze show ID straight from the Location header without downloading the full show JSON
+    const lookupRes = await fetch(`https://api.tvmaze.com/lookup/shows?thetvdb=${tvdbId}`, {
+      cache: 'no-store',
+      redirect: 'manual',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    })
+    const location = lookupRes.headers.get('location')
+    const locMatch = location?.match(/\/shows\/(\d+)/)
+    if (locMatch?.[1]) {
+      showId = locMatch[1]
+    } else if (lookupRes.ok) {
+      const show = await lookupRes.json()
+      if (show?.id) showId = String(show.id)
+    }
+  } catch {
+    return byCoord
+  }
+
+  if (!showId) return byCoord
+
+  const eps = await fetchJsonNoCache(`https://api.tvmaze.com/shows/${showId}/episodes?specials=1`)
   if (!Array.isArray(eps)) return byCoord
 
   for (const ep of eps) {
@@ -237,14 +259,21 @@ async function fetchTvMazeEpisodesByTvdb(tvdbId: number): Promise<Map<string, Ep
 
 async function fetchKitsuEpisodes(kitsuId: number, maxPages = 2): Promise<Map<string, EpisodeMetadataPatch>> {
   const byKey = new Map<string, EpisodeMetadataPatch>()
-  for (let page = 0; page < maxPages; page++) {
-    const offset = page * 20
-    const json = await fetchJsonNoCache(
-      `https://kitsu.io/api/edge/anime/${kitsuId}/episodes?page[limit]=20&page[offset]=${offset}&sort=number`,
-      { headers: { Accept: 'application/vnd.api+json' } }
+  const pageIndexes = Array.from({ length: maxPages }, (_, i) => i)
+
+  // Fire all Kitsu page URLs concurrently at once
+  const pages = await Promise.all(
+    pageIndexes.map(page =>
+      fetchJsonNoCache(
+        `https://kitsu.io/api/edge/anime/${kitsuId}/episodes?page[limit]=20&page[offset]=${page * 20}&sort=number`,
+        { headers: { Accept: 'application/vnd.api+json' } }
+      )
     )
+  )
+
+  for (const json of pages) {
     const items = json?.data
-    if (!Array.isArray(items) || items.length === 0) break
+    if (!Array.isArray(items) || items.length === 0) continue
 
     for (const item of items) {
       const attr = item?.attributes
@@ -269,8 +298,6 @@ async function fetchKitsuEpisodes(kitsuId: number, maxPages = 2): Promise<Map<st
         image: attr.thumbnail?.original ?? null
       })
     }
-
-    if (items.length < 20) break
   }
   return byKey
 }
@@ -297,28 +324,15 @@ async function getTvdbAuthToken(): Promise<string | null> {
   return token
 }
 
-async function fetchTvdbEpisodesOptional(tvdbId: number): Promise<Map<string, EpisodeMetadataPatch>> {
+async function fetchTvdbEpisodesOptional(
+  tvdbId: number,
+  estimatedEpisodeCount = 100
+): Promise<Map<string, EpisodeMetadataPatch>> {
   const byCoord = new Map<string, EpisodeMetadataPatch>()
   const token = await getTvdbAuthToken()
   if (!token) return byCoord
 
-  const maxPages = 5
-  for (let page = 0; page < maxPages; page++) {
-    // Always request English translations first so Japanese source text never overwrites title.en/overview
-    const engJson = await fetchJsonNoCache(
-      `https://api4.thetvdb.com/v4/series/${tvdbId}/episodes/default/eng?page=${page}`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    )
-    const json =
-      Array.isArray(engJson?.data?.episodes) && engJson.data.episodes.length > 0
-        ? engJson
-        : await fetchJsonNoCache(
-            `https://api4.thetvdb.com/v4/series/${tvdbId}/episodes/default?page=${page}`,
-            { headers: { Authorization: `Bearer ${token}` } }
-          )
-    const episodes = json?.data?.episodes
-    if (!Array.isArray(episodes) || episodes.length === 0) break
-
+  const applyTvdbEpisodes = (episodes: any[]) => {
     for (const ep of episodes) {
       if (!Number.isInteger(ep?.seasonNumber) || !Number.isInteger(ep?.number)) continue
 
@@ -345,9 +359,58 @@ async function fetchTvdbEpisodesOptional(tvdbId: number): Promise<Map<string, Ep
           : null
       })
     }
-
-    if (!json?.links?.next) break
   }
+
+  const fetchBatch = async (langPath: 'default/eng' | 'default', pageNums: number[]) =>
+    Promise.all(
+      pageNums.map(page =>
+        fetchJsonNoCache(
+          `https://api4.thetvdb.com/v4/series/${tvdbId}/episodes/${langPath}?page=${page}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        )
+      )
+    )
+
+  // TVDB v4 returns up to 500 episodes per page; fire all estimated pages concurrently at once
+  const initialPageCount = Math.min(10, Math.max(1, Math.ceil((estimatedEpisodeCount + 50) / 500)))
+  const initialPageNums = Array.from({ length: initialPageCount }, (_, i) => i)
+
+  let activePath: 'default/eng' | 'default' = 'default/eng'
+  let results = await fetchBatch('default/eng', initialPageNums)
+
+  if (!Array.isArray(results[0]?.data?.episodes) || results[0].data.episodes.length === 0) {
+    activePath = 'default'
+    results = await fetchBatch('default', initialPageNums)
+  }
+
+  let fetchedEpCount = 0
+  let lastValidResult: any = null
+  for (const json of results) {
+    const eps = json?.data?.episodes
+    if (!Array.isArray(eps) || eps.length === 0) continue
+    applyTvdbEpisodes(eps)
+    fetchedEpCount += eps.length
+    lastValidResult = json
+  }
+
+  // If the last page still had `links.next`, fire any remaining pages concurrently in one burst
+  const lastEps = lastValidResult?.data?.episodes
+  if (lastValidResult?.links?.next && Array.isArray(lastEps) && lastEps.length > 0) {
+    const totalItems = Number(lastValidResult?.links?.total_items)
+    const pageSize = Math.max(50, results[0]?.data?.episodes?.length || 500)
+    const remainingPages =
+      Number.isInteger(totalItems) && totalItems > fetchedEpCount
+        ? Math.min(10, Math.ceil((totalItems - fetchedEpCount) / pageSize))
+        : 3
+    const extraNums = Array.from({ length: remainingPages }, (_, i) => initialPageCount + i)
+    const extraResults = await fetchBatch(activePath, extraNums)
+    for (const json of extraResults) {
+      const eps = json?.data?.episodes
+      if (!Array.isArray(eps) || eps.length === 0) continue
+      applyTvdbEpisodes(eps)
+    }
+  }
+
   return byCoord
 }
 
@@ -365,9 +428,20 @@ async function fetchTmdbOptional(
   if (!apiKey) return null
 
   const path = isMovie ? `movie/${tmdbId}` : `tv/${tmdbId}`
-  const json = await fetchJsonNoCache(
-    `https://api.themoviedb.org/3/${path}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
-  )
+  const knownSeasons = !isMovie && preferredSeasons ? preferredSeasons.slice(0, 40) : []
+
+  // Fire show/movie details AND every known season URL simultaneously at once
+  const [json, ...knownSeasonJsons] = await Promise.all([
+    fetchJsonNoCache(
+      `https://api.themoviedb.org/3/${path}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
+    ),
+    ...knownSeasons.map(seasonNum =>
+      fetchJsonNoCache(
+        `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNum}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
+      )
+    )
+  ])
+
   if (!json || typeof json !== 'object') return null
 
   const titles: Record<string, string> = {}
@@ -385,42 +459,46 @@ async function fetchTmdbOptional(
   }
 
   const byCoord = new Map<string, EpisodeMetadataPatch>()
-  if (!isMovie && Array.isArray(json.seasons)) {
-    const available = new Set<number>(
-      json.seasons
-        .map((s: any) => Number(s?.season_number))
-        .filter((n: number) => Number.isInteger(n) && n >= 0)
-    )
-    const prioritized = preferredSeasons
-      ? preferredSeasons.filter(n => available.has(n))
-      : []
-    const seasonNumbers: number[] = Array.from(
-      new Set<number>([...prioritized, ...available])
-    ).slice(0, 40)
+  const addSeasonEpisodes = (seasonNum: number, sJson: any) => {
+    if (!Array.isArray(sJson?.episodes)) return
+    for (const ep of sJson.episodes) {
+      const epNum = Number(ep?.episode_number)
+      if (!Number.isInteger(epNum)) continue
+      mergeCoord(byCoord, `${seasonNum}:${epNum}`, {
+        title: ep.name ? { en: String(ep.name) } : undefined,
+        airDate: ep.air_date ?? null,
+        runtime: typeof ep.runtime === 'number' ? ep.runtime : null,
+        overview: ep.overview ?? null,
+        image: ep.still_path ? `https://image.tmdb.org/t/p/original${ep.still_path}` : null,
+        rating:
+          typeof ep.vote_average === 'number' && ep.vote_average > 0
+            ? ep.vote_average.toFixed(2)
+            : null
+      })
+    }
+  }
 
-    await Promise.all(
-      seasonNumbers.map(async seasonNum => {
-        const sJson = await fetchJsonNoCache(
+  for (let i = 0; i < knownSeasons.length; i++) {
+    addSeasonEpisodes(knownSeasons[i], knownSeasonJsons[i])
+  }
+
+  // Only fetch extra seasons if Tmdb_Season was empty
+  if (!isMovie && knownSeasons.length === 0 && Array.isArray(json.seasons)) {
+    const seasonNumbers: number[] = json.seasons
+      .map((s: any) => Number(s?.season_number))
+      .filter((n: number) => Number.isInteger(n) && n >= 0)
+      .slice(0, 40)
+
+    const seasonJsons = await Promise.all(
+      seasonNumbers.map(seasonNum =>
+        fetchJsonNoCache(
           `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNum}?api_key=${encodeURIComponent(apiKey)}&language=en-US`
         )
-        if (!Array.isArray(sJson?.episodes)) return
-        for (const ep of sJson.episodes) {
-          const epNum = Number(ep?.episode_number)
-          if (!Number.isInteger(epNum)) continue
-          mergeCoord(byCoord, `${seasonNum}:${epNum}`, {
-            title: ep.name ? { en: String(ep.name) } : undefined,
-            airDate: ep.air_date ?? null,
-            runtime: typeof ep.runtime === 'number' ? ep.runtime : null,
-            overview: ep.overview ?? null,
-            image: ep.still_path ? `https://image.tmdb.org/t/p/original${ep.still_path}` : null,
-            rating:
-              typeof ep.vote_average === 'number' && ep.vote_average > 0
-                ? ep.vote_average.toFixed(2)
-                : null
-          })
-        }
-      })
+      )
     )
+    for (let i = 0; i < seasonNumbers.length; i++) {
+      addSeasonEpisodes(seasonNumbers[i], seasonJsons[i])
+    }
   }
 
   return {
@@ -439,6 +517,8 @@ async function fetchTmdbOptional(
   }
 }
 
+const ANIME_LISTS_XML_URL =
+  'https://raw.githubusercontent.com/Anime-Lists/anime-lists/master/anime-list-master.xml'
 const ANIBRIDGE_MAPPINGS_URL =
   'https://github.com/anibridge/anibridge-mappings/releases/latest/download/mappings.json'
 
@@ -452,8 +532,8 @@ function parseFirstRangeStart(raw: unknown): number | null {
 }
 
 /**
- * When TMDB_API_KEY is available, reads only the real starting episode number
- * for each season in `entry.Tmdb_Season` (live, uncached).
+ * When TMDB_API_KEY is available, reads the real starting episode number
+ * for every season in `entry.Tmdb_Season` simultaneously at once (live, uncached).
  */
 async function fetchTmdbSeasonStartsFromApi(entry: MappingEntry): Promise<Map<number, number> | null> {
   const apiKey = process.env.TMDB_API_KEY?.trim()
@@ -489,8 +569,61 @@ async function fetchTmdbSeasonStartsFromApi(entry: MappingEntry): Promise<Map<nu
 }
 
 /**
- * Fallback (when TMDB_API_KEY is absent) to detect continuous TMDB episode numbering
- * such as One Piece S2 starting at 62 instead of 1. Always fetched live (no cache).
+ * Fast (~130ms, uncached) continuous TMDB season start check using Anime-Lists XML when AniDb_Id is present.
+ * Returns null if XML could not be read or does not contain the entry (triggering anibridge fallback).
+ */
+async function fetchTmdbSeasonStartsFromAnimeListsXml(
+  entry: MappingEntry
+): Promise<Map<number, number> | null> {
+  if (!entry.AniDb_Id) return null
+  try {
+    const res = await fetch(ANIME_LISTS_XML_URL, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    })
+    if (!res.ok) return null
+    const xml = await res.text()
+    const marker = `anidbid="${entry.AniDb_Id}"`
+    const idx = xml.indexOf(marker)
+    if (idx === -1) return null
+
+    const tagStart = xml.lastIndexOf('<anime', idx)
+    const endIdx = xml.indexOf('</anime>', idx)
+    if (tagStart === -1 || endIdx === -1) return null
+
+    const block = xml.slice(tagStart, endIdx)
+    const headerEnd = block.indexOf('>')
+    const header = headerEnd !== -1 ? block.slice(0, headerEnd) : block
+    const tmdbSeasonAttr = header.match(/tmdbseason="([^"]*)"/)?.[1] ?? ''
+    if (tmdbSeasonAttr !== 'a') {
+      return new Map()
+    }
+
+    const starts = new Map<number, number>()
+    for (const m of block.matchAll(/<mapping\b([^>]*)>/g)) {
+      const attrs = m[1]
+      const ts = attrs.match(/\btmdbseason="(\d+)"/)?.[1]
+      const st = attrs.match(/\bstart="(\d+)"/)?.[1]
+      if (!ts || !st) continue
+      const sNum = Number(ts)
+      const startNum = Number(st)
+      if (Number.isInteger(sNum) && sNum > 0 && Number.isInteger(startNum) && startNum > 0) {
+        const prev = starts.get(sNum)
+        if (prev === undefined || startNum < prev) {
+          starts.set(sNum, startNum)
+        }
+      }
+    }
+    return starts
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Fallback (when TMDB_API_KEY and Anime-Lists XML cannot resolve it) to detect continuous TMDB
+ * episode numbering such as One Piece S2 starting at 62 instead of 1. Always fetched live (no cache).
  */
 async function fetchTmdbSeasonStartsFromAnibridge(
   entry: MappingEntry
@@ -534,8 +667,38 @@ async function fetchTmdbSeasonStartsFromAnibridge(
   return starts.size > 0 ? starts : null
 }
 
+async function resolveTmdbSeasonStartsLive(entry: MappingEntry): Promise<Map<number, number> | undefined> {
+  const apiStarts = await fetchTmdbSeasonStartsFromApi(entry)
+  if (apiStarts && apiStarts.size > 0) return apiStarts
+
+  const xmlStarts = await fetchTmdbSeasonStartsFromAnimeListsXml(entry)
+  if (xmlStarts !== null) {
+    return xmlStarts.size > 0 ? xmlStarts : undefined
+  }
+
+  return (await fetchTmdbSeasonStartsFromAnibridge(entry)) ?? undefined
+}
+
+function estimateExpectedEpisodes(entry: MappingEntry): number {
+  const countRanges = (ranges: MappingEntry['Tvdb_Season']) => {
+    if (!Array.isArray(ranges)) return 0
+    let sum = 0
+    for (const b of ranges) {
+      if (!b || typeof b !== 'object') continue
+      if (typeof b.end === 'number' && typeof b.start === 'number' && b.end >= b.start) {
+        sum += b.end - b.start + 1
+      } else {
+        sum += 24
+      }
+    }
+    return sum
+  }
+  return Math.max(countRanges(entry.Tvdb_Season), countRanges(entry.Tmdb_Season))
+}
+
 /**
  * Fetches live uncached metadata for a single SIMPLYAKIB/Mappings entry.
+ * Fires all sources, seasons, and pages concurrently at once.
  */
 export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetadata> {
   const plan = getMetadataSourcePlan(entry)
@@ -549,25 +712,61 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
       )
     : undefined
   const checkTmdbOffsets = !plan.isMovie && needsTmdbSeasonOffsetCheck(entry)
+  const estimatedEps = hasSeasonData ? estimateExpectedEpisodes(entry) : 0
 
-  const [anilistRes, anizipRes, tvdbRes, tvmazeRes, tmdbRes, kitsuRes] = await Promise.all([
+  // Fire ALL episode & metadata URLs simultaneously at T=0
+  const tvmazePromise =
+    plan.useTvdb && hasSeasonData && entry.Tvdb_Id
+      ? fetchTvMazeEpisodesByTvdb(entry.Tvdb_Id)
+      : Promise.resolve(null)
+
+  const hasTvdbKey = Boolean(process.env.TVDB_API_KEY?.trim())
+  const hasTmdbKey = Boolean(process.env.TMDB_API_KEY?.trim())
+  const canUseTmdb = Boolean(entry.Tmdb_Id && hasTmdbKey)
+  // Always fetch TMDB immediately if movie, no Tvdb_Id, or TVDB_API_KEY is missing (so TVDB will return nothing).
+  const fetchTmdbUpfront = canUseTmdb && (plan.useTmdb || !hasTvdbKey)
+
+  const needSeparateOffsetFetch = checkTmdbOffsets && !fetchTmdbUpfront
+
+  let [anilistRes, anizipRes, tvdbRes, tmdbRes, kitsuRes, tmdbStartsRes] = await Promise.all([
     entry.Anilist_Id ? fetchAniListMetadata(entry.Anilist_Id) : Promise.resolve(null),
     fetchAniZipMetadata(entry),
     plan.useTvdb && hasSeasonData && entry.Tvdb_Id
-      ? fetchTvdbEpisodesOptional(entry.Tvdb_Id)
+      ? fetchTvdbEpisodesOptional(entry.Tvdb_Id, estimatedEps)
       : Promise.resolve(null),
-    plan.useTvdb && hasSeasonData && entry.Tvdb_Id
-      ? fetchTvMazeEpisodesByTvdb(entry.Tvdb_Id)
+    fetchTmdbUpfront
+      ? fetchTmdbOptional(entry.Tmdb_Id!, plan.isMovie, preferredTmdbSeasons)
       : Promise.resolve(null),
-    plan.useTmdb && entry.Tmdb_Id
-      ? fetchTmdbOptional(entry.Tmdb_Id, plan.isMovie, preferredTmdbSeasons)
-      : Promise.resolve(null),
-    hasSeasonData && entry.Kitsu_Id ? fetchKitsuEpisodes(entry.Kitsu_Id) : Promise.resolve(null)
+    entry.Kitsu_Id ? fetchKitsuEpisodes(entry.Kitsu_Id, plan.isMovie ? 1 : 2) : Promise.resolve(null),
+    needSeparateOffsetFetch ? resolveTmdbSeasonStartsLive(entry) : Promise.resolve(undefined)
   ])
 
-  if (checkTmdbOffsets && (!tmdbRes || tmdbRes.byCoord.size === 0)) {
-    const apiStarts = await fetchTmdbSeasonStartsFromApi(entry)
-    meta.tmdbSeasonStarts = apiStarts ?? (await fetchTmdbSeasonStartsFromAnibridge(entry)) ?? undefined
+  // If TVDB was attempted but returned nothing or missed episodes, fall back to TMDB.
+  const tvdbReturnedNothing =
+    !tvdbRes || tvdbRes.size === 0 || (estimatedEps > 0 && tvdbRes.size < estimatedEps)
+  if (!tmdbRes && canUseTmdb && plan.useTvdb && tvdbReturnedNothing) {
+    tmdbRes = await fetchTmdbOptional(entry.Tmdb_Id!, plan.isMovie, preferredTmdbSeasons)
+  }
+
+  // If primary sources already cover the mapped episodes, only allow slow TVMaze a short 250ms grace window;
+  // if primary sources missed episodes, wait for TVMaze in full.
+  const primaryEpisodeCount = Math.max(
+    anizipRes?.byKey.size ?? 0,
+    tvdbRes?.size ?? 0,
+    tmdbRes?.byCoord.size ?? 0
+  )
+  const hasGoodPrimaryCoverage =
+    !hasSeasonData || (primaryEpisodeCount > 0 && primaryEpisodeCount >= estimatedEps)
+
+  const tvmazeRes = hasGoodPrimaryCoverage
+    ? await Promise.race([
+        tvmazePromise,
+        new Promise<null>(resolve => setTimeout(() => resolve(null), 250))
+      ])
+    : await tvmazePromise
+
+  if (tmdbStartsRes && tmdbStartsRes.size > 0) {
+    meta.tmdbSeasonStarts = tmdbStartsRes
   }
 
   // Merge titles: rich multilingual set (ani.zip) + TMDB + AniList fill
@@ -598,16 +797,35 @@ export async function fetchLiveMetadata(entry: MappingEntry): Promise<LiveMetada
     meta.anilist = anilistRes.info
   }
 
-  if (!hasSeasonData) {
-    meta.details = {
-      overview: tmdbRes?.details?.overview ?? anilistRes?.info.description ?? null,
-      airDate: tmdbRes?.details?.airDate ?? anilistRes?.info.startDate ?? null,
-      runtime: tmdbRes?.details?.runtime ?? anilistRes?.info.duration ?? null,
-      rating:
-        tmdbRes?.details?.rating ??
-        (typeof anilistRes?.info.averageScore === 'number'
-          ? (anilistRes.info.averageScore / 10).toFixed(2)
-          : null)
+  meta.details = {
+    overview: tmdbRes?.details?.overview ?? anilistRes?.info.description ?? null,
+    airDate: tmdbRes?.details?.airDate ?? anilistRes?.info.startDate ?? null,
+    runtime: tmdbRes?.details?.runtime ?? anilistRes?.info.duration ?? null,
+    rating:
+      tmdbRes?.details?.rating ??
+      (typeof anilistRes?.info.averageScore === 'number'
+        ? (anilistRes.info.averageScore / 10).toFixed(2)
+        : null)
+  }
+
+  if (plan.isMovie) {
+    // Movies always emit ONLY episode "1"; ignore any TV-show extra episodes from ani.zip or Kitsu.
+    if (tmdbRes?.details) {
+      mergeCoord(meta.episodesByKey, '1', {
+        title: Object.keys(tmdbRes.titles).length > 0 ? tmdbRes.titles : undefined,
+        airDate: tmdbRes.details.airDate ?? null,
+        runtime: tmdbRes.details.runtime ?? null,
+        overview: tmdbRes.details.overview ?? null,
+        rating: tmdbRes.details.rating ?? null
+      })
+    }
+    const anizipEp1 = anizipRes?.byKey.get('1')
+    if (anizipEp1) {
+      mergeCoord(meta.episodesByKey, '1', anizipEp1)
+    }
+    const kitsuEp1 = kitsuRes?.get('1')
+    if (kitsuEp1) {
+      mergeCoord(meta.episodesByKey, '1', kitsuEp1)
     }
     return meta
   }
