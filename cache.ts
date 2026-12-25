@@ -161,6 +161,42 @@ export type MappingIdField = string
 
 const NON_ID_FIELDS = new Set(['id', 'type', 'tvdb_season', 'tmdb_season', 'lastupdated'])
 
+export type IdFieldType = 'integer' | 'string'
+
+const KNOWN_STRING_ID_FIELDS = new Set<string>([
+  'imdb_id',
+  'animeplanet_id',
+  'notify_id',
+  'hikka_id'
+])
+
+export function getIdFieldType(
+  field: MappingIdField,
+  fieldTypes?: Record<MappingIdField, IdFieldType>
+): IdFieldType {
+  if (fieldTypes && field in fieldTypes) return fieldTypes[field]
+  return KNOWN_STRING_ID_FIELDS.has(field.toLowerCase()) ? 'string' : 'integer'
+}
+
+export function detectIdFieldTypes(
+  entries: MappingEntry[],
+  idFields: readonly MappingIdField[]
+): Record<MappingIdField, IdFieldType> {
+  const types: Record<MappingIdField, IdFieldType> = {}
+  for (const field of idFields) {
+    types[field] = KNOWN_STRING_ID_FIELDS.has(field.toLowerCase()) ? 'string' : 'integer'
+  }
+  for (const entry of entries) {
+    for (const field of idFields) {
+      if (types[field] === 'string') continue
+      if (typeof entry[field] === 'string' && entry[field].trim().length > 0) {
+        types[field] = 'string'
+      }
+    }
+  }
+  return types
+}
+
 /**
  * Strict allowlist of the ONLY 18 ID fields allowed to be saved in the episode cache.
  * No extra fields (such as `id`, `tmdb_id`, `tvdb_id`, `imdb_id`, `trakt_id`, `letterboxd_id`)
@@ -298,6 +334,7 @@ export interface MappingsCacheSnapshot {
   entryCount: number
   gzipLevel: number
   idFields: MappingIdField[]
+  idFieldTypes: Record<MappingIdField, IdFieldType>
   queryParamToField: Record<string, MappingIdField>
   supportedQueryParams: string[]
   lastUpdated: number | null
@@ -344,23 +381,27 @@ export interface MappingsCacheOptions {
 export interface LookupResult {
   param: string
   field: MappingIdField
-  isMulti: boolean
   recached: boolean
-  data: MappingEntry | Record<string, MappingEntry | null> | null
+  position?: number
+  data: MappingEntry | null
 }
 
 /**
- * Normalizes any numeric or string ID for consistent O(1) index access.
- * - Pure integer strings (e.g. `"021"`) become canonical positive integers (`"21"`).
- * - Non-numeric string IDs (e.g. `"TT0213338"`, `"Tk3ccKimg"`, `"cowboy-bebop-d572ee"`)
- *   are trimmed and lowercased.
+ * Normalizes an ID value for consistent O(1) index access based on its field type:
+ * - Integer-only fields accept ONLY strict positive integer strings (e.g. `"20"`).
+ * - String fields are trimmed and lowercased without integer coercion (e.g. `"TT0409591"`, `"00123"`).
  */
-export function normalizeLookupKey(_field: MappingIdField, rawValue: unknown): string | null {
+export function normalizeLookupKey(
+  field: MappingIdField,
+  rawValue: unknown,
+  fieldType: IdFieldType = getIdFieldType(field)
+): string | null {
   if (rawValue === null || rawValue === undefined) return null
   const trimmed = String(rawValue).trim()
   if (!trimmed) return null
 
-  if (/^-?\d+$/.test(trimmed)) {
+  if (fieldType === 'integer') {
+    if (!/^\d+$/.test(trimmed)) return null
     const num = Number(trimmed)
     if (!Number.isSafeInteger(num) || num <= 0) return null
     return String(num)
@@ -427,6 +468,7 @@ export function buildCacheSnapshot(
   }
 
   const idFields = detectIdFields(entries)
+  const idFieldTypes = detectIdFieldTypes(entries, idFields)
   const queryParamToField = buildQueryParamMap(idFields)
   const supportedQueryParams = Object.keys(queryParamToField)
   const indexes = createEmptyIndexes(idFields)
@@ -444,7 +486,8 @@ export function buildCacheSnapshot(
       const entry = slice[offset]
       const position = chunkIndex * MAPPINGS_CHUNK_SIZE + offset
       for (const field of idFields) {
-        const key = normalizeLookupKey(field, entry[field])
+        const key = normalizeLookupKey(field, entry[field], idFieldTypes[field])
+        // Always keep the FIRST document when duplicate IDs appear in the dataset
         if (key !== null && !indexes[field].has(key)) {
           indexes[field].set(key, position)
         }
@@ -458,6 +501,7 @@ export function buildCacheSnapshot(
     entryCount: entries.length,
     gzipLevel: resolvedLevel,
     idFields,
+    idFieldTypes,
     queryParamToField,
     supportedQueryParams,
     lastUpdated,
@@ -595,37 +639,21 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
   function readFromSnapshot(
     snapshot: MappingsCacheSnapshot,
     field: MappingIdField,
-    ids: string[]
-  ): { foundAll: boolean; single: MappingEntry | null; multi: Record<string, MappingEntry | null> } {
+    rawId: string
+  ): { entry: MappingEntry | null; position?: number } {
     const index = snapshot.indexes[field]
-    if (!index) {
-      return { foundAll: false, single: null, multi: Object.fromEntries(ids.map(id => [id, null])) }
-    }
+    if (!index) return { entry: null }
 
-    const decodedChunks = new Map<number, MappingEntry[]>()
+    const key = normalizeLookupKey(field, rawId, getIdFieldType(field, snapshot.idFieldTypes))
+    if (key === null) return { entry: null }
 
-    if (ids.length === 1) {
-      const rawId = ids[0]
-      const key = normalizeLookupKey(field, rawId)
-      const position = key !== null ? index.get(key) : undefined
-      const hit = position !== undefined ? decodeChunkEntry(snapshot, position, decodedChunks) : null
-      return {
-        foundAll: hit !== null,
-        single: hit,
-        multi: {}
-      }
-    }
+    const position = index.get(key)
+    if (position === undefined) return { entry: null }
 
-    let foundAll = true
-    const multi: Record<string, MappingEntry | null> = {}
-    for (const rawId of ids) {
-      const key = normalizeLookupKey(field, rawId)
-      const position = key !== null ? index.get(key) : undefined
-      const hit = position !== undefined ? decodeChunkEntry(snapshot, position, decodedChunks) : null
-      if (!hit) foundAll = false
-      multi[rawId] = hit
+    return {
+      entry: decodeChunkEntry(snapshot, position, new Map<number, MappingEntry[]>()),
+      position
     }
-    return { foundAll, single: null, multi }
   }
 
   async function lookupMappings(paramName: string, rawValue: string): Promise<LookupResult> {
@@ -666,15 +694,16 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       )
     }
 
-    const ids = [...new Set(String(rawValue).split(',').map(part => part.trim()).filter(Boolean))]
-    if (ids.length === 0) {
-      return { param: normalizedParam, field, isMulti: false, recached, data: null }
+    const singleId = String(rawValue).trim()
+    if (!singleId) {
+      return { param: normalizedParam, field, recached, data: null }
     }
 
-    let read = readFromSnapshot(snapshot, field, ids)
+    let read = readFromSnapshot(snapshot, field, singleId)
 
-    const hasValidIdSyntax = ids.some(id => normalizeLookupKey(field, id) !== null)
-    if (!read.foundAll && hasValidIdSyntax && !recached) {
+    const hasValidIdSyntax =
+      normalizeLookupKey(field, singleId, getIdFieldType(field, snapshot.idFieldTypes)) !== null
+    if (!read.entry && hasValidIdSyntax && !recached) {
       // Release local reference so the old mappings cache can be freed before fetching.
       snapshot = null
       try {
@@ -682,7 +711,7 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
         recached = true
         const nextField = snapshot.queryParamToField[normalizedParam] ?? field
         field = nextField
-        read = readFromSnapshot(snapshot, field, ids)
+        read = readFromSnapshot(snapshot, field, singleId)
       } catch (err) {
         console.error(
           '[cache] Miss-triggered recache failed after clearing old mappings cache:',
@@ -691,22 +720,12 @@ export function createMappingsCache(options: MappingsCacheOptions = {}) {
       }
     }
 
-    if (ids.length === 1) {
-      return {
-        param: normalizedParam,
-        field,
-        isMulti: false,
-        recached,
-        data: read.single
-      }
-    }
-
     return {
       param: normalizedParam,
       field,
-      isMulti: true,
       recached,
-      data: read.multi
+      position: read.position,
+      data: read.entry
     }
   }
 
@@ -1076,7 +1095,11 @@ function isUrlLike(value: string): boolean {
  * Validates and builds a canonical episode cache key strictly from the 18 allowlisted ID fields.
  * Rejects raw URLs and any non-allowlisted field name.
  */
-export function buildEpisodeCacheKey(fieldName: string, rawValue: unknown): string | null {
+export function buildEpisodeCacheKey(
+  fieldName: string,
+  rawValue: unknown,
+  fieldType?: IdFieldType
+): string | null {
   const field = fieldName.trim().toLowerCase()
   if (!ALLOWED_EPISODE_CACHE_FIELD_SET.has(field)) return null
   if (isUrlLike(field)) return null
@@ -1085,20 +1108,35 @@ export function buildEpisodeCacheKey(fieldName: string, rawValue: unknown): stri
   const trimmed = String(rawValue).trim()
   if (!trimmed || isUrlLike(trimmed)) return null
 
-  const normalized = normalizeLookupKey(field, trimmed)
+  const normalized = normalizeLookupKey(field, trimmed, fieldType)
   if (!normalized) return null
   return `${field}:${normalized}`
 }
 
 /**
  * Extracts ONLY allowlisted non-null ID keys from a MappingEntry (maximum 18 field types).
+ * When `snapshot` and `entryPosition` are provided, skips any duplicate ID that already
+ * belongs to an earlier document so the first document always owns that ID in episodeCache.
  */
-export function extractAllowedEpisodeCacheKeys(entry: MappingEntry): string[] {
+export function extractAllowedEpisodeCacheKeys(
+  entry: MappingEntry,
+  snapshot?: MappingsCacheSnapshot | null,
+  entryPosition?: number
+): string[] {
   const keys: string[] = []
   for (const field of ALLOWED_EPISODE_CACHE_FIELDS) {
     const entryProp = EPISODE_CACHE_FIELD_TO_ENTRY_KEY[field]
-    const key = buildEpisodeCacheKey(field, entry[entryProp])
-    if (key) keys.push(key)
+    const fieldType = snapshot ? getIdFieldType(entryProp, snapshot.idFieldTypes) : undefined
+    const key = buildEpisodeCacheKey(field, entry[entryProp], fieldType)
+    if (!key) continue
+    if (snapshot && entryPosition !== undefined) {
+      const normalized = key.slice(field.length + 1)
+      const ownerPos = snapshot.indexes[entryProp]?.get(normalized)
+      if (ownerPos !== undefined && ownerPos !== entryPosition) {
+        continue
+      }
+    }
+    keys.push(key)
   }
   return keys
 }
@@ -1297,8 +1335,11 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
     return storeRecord([key], compressed, ttlMs, nextAiringAt).length > 0
   }
 
-  function getCachedRecordForEntry(entry: MappingEntry): CachedEpisodeRecord | null {
-    const keys = extractAllowedEpisodeCacheKeys(entry)
+  function getCachedRecordForEntry(
+    entry: MappingEntry,
+    canonicalKeys?: string[]
+  ): CachedEpisodeRecord | null {
+    const keys = canonicalKeys ?? extractAllowedEpisodeCacheKeys(entry)
     const currentNow = now()
 
     for (const key of keys) {
@@ -1331,10 +1372,11 @@ export function createEpisodeCache<T = unknown>(options: EpisodeCacheOptions = {
     entry: MappingEntry,
     episodes: T,
     ttlMs = defaultTtlMs,
-    nextAiringAt: number | null = null
+    nextAiringAt: number | null = null,
+    canonicalKeys?: string[]
   ): { gzipBuffer: Buffer; storedKeys: string[] } {
     const compressed = compressValueToGzip(episodes, gzipLevel)
-    const keys = extractAllowedEpisodeCacheKeys(entry)
+    const keys = canonicalKeys ?? extractAllowedEpisodeCacheKeys(entry)
     const storedKeys = storeRecord(keys, compressed, ttlMs, nextAiringAt)
     return { gzipBuffer: compressed, storedKeys }
   }

@@ -20,10 +20,10 @@ All datasets and cached responses are stored directly through `cache.ts` (behind
 
 ## Response Format
 
-Every successful request returns a JSON object with four top-level fields in order: `titles`, `episodes`, `images`, and `mappings`.
+Every successful request returns a JSON object with four top-level fields in order: `Titles`, `Episodes`, `Artworks`, and `Mappings`.
 
-- **`titles`**: Localized show or movie titles (empty or null language keys are omitted).
-- **`episodes`**: Sequential episode map (`{ "1": { ... }, "2": { ... } }`). Every episode contains 13 PascalCase fields in this order (unavailable values are `null`):
+- **`Titles`**: Localized show or movie titles using lowercase ISO language codes (empty or null keys are omitted).
+- **`Episodes`**: Sequential episode map (`{ "1": { ... }, "2": { ... } }`). Every episode contains 13 PascalCase fields in this order (unavailable values are `null`):
   - `TvdbSeason`
   - `TvdbEpisode`
   - `TmdbSeason`
@@ -37,9 +37,9 @@ Every successful request returns a JSON object with four top-level fields in ord
   - `Episode`
   - `AnidbEid`
   - `Rating`
-- **`images`**: Array of artwork objects (`{ "coverType": "...", "url": "..." }`).
-- **`mappings`**: Tracker IDs from `SIMPLYAKIB/Mappings`, with `type` placed at the end.
-- **Movies** return episode `"1"` inside `episodes` with the movie's title, air date, runtime, overview, image, and rating.
+- **`Artworks`**: Flat 4-field object containing direct artwork URLs (or `null`): `Banner`, `Poster`, `Logo`, and `Background`.
+- **`Mappings`**: Tracker IDs in the exact field order and capitalization of `SIMPLYAKIB/Mappings` (excluding internal `Id`, `Tvdb_Season`, and `Tmdb_Season`), keeping raw values and placing `Type` at the end.
+- **Movies** return episode `"1"` inside `Episodes` with the movie's title, air date, runtime, overview, image, and rating.
 - Only aired episodes are included; season wrapper keys like `S1`/`S2` are excluded.
 - Shows that use continuous TMDB episode numbering across seasons (such as One Piece Season 2 starting at episode `62`) preserve the exact TMDB episode number.
 - `AbsoluteEpisode` counts main episodes (`1, 2, 3, ...`) and skips Season 0 specials, except for anime whose `Type` is `"Special"`, which are numbered sequentially.
@@ -48,12 +48,21 @@ Every successful request returns a JSON object with four top-level fields in ord
 
 ```json
 {
-  "titles": {
-    "x-jat": "Chobits",
-    "ja": "ちょびっツ",
-    "en": "Chobits"
+  "Titles": {
+    "de": "Naruto",
+    "en": "Naruto",
+    "fr": "Naruto",
+    "it": "Naruto",
+    "ja": "NARUTO -ナルト-",
+    "pt": "Naruto",
+    "ru": "Наруто",
+    "es": "Naruto",
+    "zh-Hans": "火影忍者",
+    "ko": "나루토",
+    "pl": "Naruto",
+    "x-jat": "NARUTO"
   },
-  "episodes": {
+  "Episodes": {
     "1": {
       "TvdbSeason": 1,
       "TvdbEpisode": 1,
@@ -61,53 +70,50 @@ Every successful request returns a JSON object with four top-level fields in ord
       "TmdbEpisode": 1,
       "AbsoluteEpisode": 1,
       "Title": {
-        "en": "Chi Awakens",
-        "ja": "ちぃ 目覚める"
+        "ja": "参上! うずまきナルト",
+        "en": "Enter: Naruto Uzumaki!",
+        "x-jat": "Sanjou! Uzumaki Naruto"
       },
-      "AirDate": "2002-04-02",
-      "Runtime": 30,
-      "Overview": "Hideki has moved to the city from the country...",
-      "Image": "https://artworks.thetvdb.com/banners/episodes/72070/71885.jpg",
+      "AirDate": "2002-10-03",
+      "Runtime": 25,
+      "Overview": "Welcome to the Village Hidden in the Leaves, where deadly serious Ninja roam the landscape and the seriously mischievous Naruto Uzumaki causes trouble everywhere he goes. But when he steals the ancient scroll of sealing, he unleashes a rare power rarely seen in a 12-year-old boy!",
+      "Image": "https://artworks.thetvdb.com/banners/episodes/78857/296975.jpg",
       "Episode": "1",
-      "AnidbEid": 34,
-      "Rating": "7.50"
+      "AnidbEid": null,
+      "Rating": null
     }
   },
-  "images": [
-    {
-      "coverType": "Banner",
-      "url": "https://artworks.thetvdb.com/banners/graphical/72070-g.jpg"
-    },
-    {
-      "coverType": "Poster",
-      "url": "https://artworks.thetvdb.com/banners/v4/series/72070/posters/62fdc8c32ca03.jpg"
-    }
-  ],
-  "mappings": {
-    "animeplanet_id": "chobits",
-    "kitsu_id": 40,
-    "mal_id": 59,
-    "anilist_id": 59,
-    "anisearch_id": 1526,
-    "anidb_id": 12,
-    "livechart_id": 3672,
-    "thetvdb_id": 72070,
-    "imdb_id": "tt0326672",
-    "themoviedb_id": "37527",
-    "simkl_id": 39931,
-    "animenewsnetwork_id": 357,
-    "animecountdown_id": 39931,
-    "annict_id": null,
-    "trakt_id": null,
-    "shoboi_id": null,
-    "notify_id": null,
-    "hikka_id": null,
-    "kaize_id": null,
-    "nautiljon_id": null,
-    "silveryasha_id": null,
-    "otakotaku_id": null,
-    "letterboxd_id": null,
-    "type": "Tv Show"
+  "Artworks": {
+    "Banner": "https://artworks.thetvdb.com/banners/graphical/78857-g3.jpg",
+    "Poster": "https://artworks.thetvdb.com/banners/seasons/78857-1.jpg",
+    "Logo": "https://artworks.thetvdb.com/banners/v4/series/78857/clearlogo/611b6a908fa9d.png",
+    "Background": "https://artworks.thetvdb.com/banners/fanart/original/78857-32.jpg"
+  },
+  "Mappings": {
+    "Anilist_Id": 20,
+    "MyAnimeList_Id": 20,
+    "AniDb_Id": 239,
+    "Kitsu_Id": 11,
+    "Tmdb_Id": 46260,
+    "Tvdb_Id": 78857,
+    "Imdb_Id": "tt0409591",
+    "Simkl_Id": 39508,
+    "AnimePlanet_Id": "naruto",
+    "AniSearch_Id": 2788,
+    "LiveChart_Id": 3585,
+    "AnimeNewsNetwork_Id": 1825,
+    "AnimeCountdown_Id": 39508,
+    "Annict_Id": 1493,
+    "Trakt_Id": 46003,
+    "Shoboi_Id": 210,
+    "Notify_Id": "Pjip5Kmmg",
+    "Hikka_Id": "naruto-d8ec41",
+    "Kaize_Id": 47,
+    "Nautiljon_Id": 51,
+    "SilverYasha_Id": 1563,
+    "Otakotaku_Id": 760,
+    "Letterboxd_Id": null,
+    "Type": "Tv Show"
   }
 }
 ```
@@ -115,9 +121,14 @@ Every successful request returns a JSON object with four top-level fields in ord
 ### Metadata Sources & Fallback Order
 
 - **IDs & season ranges**: `SIMPLYAKIB/Mappings` (`data/mappings.json`).
-- **Movies**: Use TMDB for episode/movie metadata.
+- **Movies**: Use TMDB for episode/movie metadata (never TVDB).
 - **Entries without `Tvdb_Id`**: Use TMDB.
-- **TV shows**: Fetch from TVDB first and fall back to TMDB when TVDB returns empty or partial data (when `Tmdb_Id` and `TMDB_API_KEY` are configured), enriching remaining missing fields from `ani.zip`, Kitsu, TVMaze, and AniList.
+- **TV shows**: Fetch from TVDB first and fall back to TMDB when TVDB returns empty or partial data (when `Tmdb_Id` and `TMDB_API_KEY` are configured), enriching missing fields from TVMaze, Kitsu, and AniList.
+- **`Artworks` fallback (per field: `Banner`, `Poster`, `Logo`, `Background`)**:
+  - **Non-movies with `Tvdb_Id`**: TVDB season-specific → TMDB season-specific → TVDB series → TMDB series → AniList (`Banner` and largest `Poster`) → `null`.
+  - **Movies or entries without `Tvdb_Id`**: TMDB season-specific (skipped for movies) → TMDB series/movie → AniList (`Banner` and largest `Poster`) → `null`.
+  - When multiple seasons are mapped, the lowest non-zero season is used (`0` is used only when the entry maps solely to season `0`).
+  - **Language preference (`Artworks` only)**: English is preferred first; if English is unavailable, the highest-scoring / top-voted artwork from any language is picked.
 
 ---
 
@@ -174,7 +185,7 @@ Optional environment variables (`PORT`, `CACHE_MAX_MB`, `CACHE_GZIP_LEVEL`, `RES
 
 ## API Usage
 
-Only `GET /mappings` is exposed. All other routes return `404`. Comma-separated multi-ID lookups are supported (for example `/mappings?anilist=1,59`).
+Only `GET /mappings` is exposed. All other routes return `404`.
 
 Error responses use a consistent JSON format (`400` for invalid URLs or missing/unsupported parameters, `404` when an anime or route is not found, `405` for unsupported methods, and `500`/`502` for unexpected or upstream failures):
 
@@ -186,31 +197,30 @@ Error responses use a consistent JSON format (`400` for invalid URLs or missing/
 ```
 
 ```text
-GET /mappings?anilist=1
-GET /mappings?anilist_id=59
-GET /mappings?anilist=1,59
+GET /mappings?anilist=20
+GET /mappings?anilist_id=20
 GET /mappings?mal=20
-GET /mappings?anidb=15274
-GET /mappings?tvdb=76885
-GET /mappings?tmdb=30991
-GET /mappings?kitsu=1
-GET /mappings?imdb=tt0213338
-GET /mappings?simkl=37089
-GET /mappings?animeplanet=cowboy-bebop
-GET /mappings?anisearch=1572
-GET /mappings?livechart=3418
-GET /mappings?animenewsnetwork=13
-GET /mappings?animecountdown=37089
-GET /mappings?annict=360
-GET /mappings?trakt=30857
-GET /mappings?shoboi=538
-GET /mappings?notify=Tk3ccKimg
-GET /mappings?hikka=cowboy-bebop-d572ee
-GET /mappings?kaize=265
-GET /mappings?nautiljon=...
-GET /mappings?silveryasha=2652
-GET /mappings?otakotaku=1149
-GET /mappings?letterboxd=...
+GET /mappings?anidb=239
+GET /mappings?tvdb=78857
+GET /mappings?tmdb=46260
+GET /mappings?kitsu=11
+GET /mappings?imdb=tt0409591
+GET /mappings?simkl=39508
+GET /mappings?animeplanet=naruto
+GET /mappings?anisearch=2788
+GET /mappings?livechart=3585
+GET /mappings?animenewsnetwork=1825
+GET /mappings?animecountdown=39508
+GET /mappings?annict=1493
+GET /mappings?trakt=46003
+GET /mappings?shoboi=210
+GET /mappings?notify=Pjip5Kmmg
+GET /mappings?hikka=naruto-d8ec41
+GET /mappings?kaize=47
+GET /mappings?nautiljon=51
+GET /mappings?silveryasha=1563
+GET /mappings?otakotaku=760
+GET /mappings?letterboxd=51922
 ```
 
 ---

@@ -13,6 +13,7 @@ import {
   UnsupportedParamError,
   computeEpisodeCacheTtlDetails,
   episodeCache,
+  extractAllowedEpisodeCacheKeys,
   getCacheMemoryStats,
   gunzipToBuffer,
   gzipBuffer,
@@ -21,7 +22,7 @@ import {
   subScheduleCache,
   type MappingEntry
 } from './cache.js'
-import { formatAniZipEntry, type AniZipFormattedOutput } from './formatter.js'
+import { formatAniZipEntry } from './formatter.js'
 import { fetchLiveMetadata } from './metadata.js'
 
 const PORT = Number(process.env.PORT) || 3000
@@ -146,8 +147,13 @@ function findQueryParam(
   return null
 }
 
-async function resolveEntryGzip(entry: MappingEntry): Promise<Buffer> {
-  const cached = episodeCache.getCachedRecordForEntry(entry)
+async function resolveEntryGzip(entry: MappingEntry, entryPosition?: number): Promise<Buffer> {
+  const canonicalKeys = extractAllowedEpisodeCacheKeys(
+    entry,
+    mappingsCache.getSnapshot(),
+    entryPosition
+  )
+  const cached = episodeCache.getCachedRecordForEntry(entry, canonicalKeys)
   if (cached) {
     return cached.gzipBuffer
   }
@@ -165,21 +171,14 @@ async function resolveEntryGzip(entry: MappingEntry): Promise<Buffer> {
     subSnapshot,
     Date.now()
   )
-  const { gzipBuffer } = episodeCache.setCachedRecordForEntry(entry, formatted, ttlMs, nextAiringAt)
+  const { gzipBuffer } = episodeCache.setCachedRecordForEntry(
+    entry,
+    formatted,
+    ttlMs,
+    nextAiringAt,
+    canonicalKeys
+  )
   return gzipBuffer
-}
-
-async function resolveEntryObject(entry: MappingEntry): Promise<AniZipFormattedOutput> {
-  const gz = await resolveEntryGzip(entry)
-  try {
-    return JSON.parse(gunzipToBuffer(gz).toString('utf8')) as AniZipFormattedOutput
-  } catch (err) {
-    const cached = episodeCache.getCachedRecordForEntry(entry)
-    if (cached && cached.gzipBuffer === gz) {
-      episodeCache.deleteRecord(cached)
-    }
-    throw err
-  }
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -245,25 +244,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return
     }
 
-    if (!result.isMulti) {
-      const gzipBuffer = await resolveEntryGzip(result.data as MappingEntry)
-      sendGzippedBuffer(req, res, 200, gzipBuffer, headOnly)
-      return
-    }
-
-    const rawMap = result.data as Record<string, MappingEntry | null>
-    const pairs = await Promise.all(
-      Object.entries(rawMap).map(async ([id, entry]) => {
-        if (!entry) return [id, null] as const
-        return [id, await resolveEntryObject(entry)] as const
-      })
-    )
-    const formattedMap: Record<string, AniZipFormattedOutput | null> = {}
-    for (const [id, value] of pairs) {
-      formattedMap[id] = value
-    }
-
-    sendJson(req, res, 200, formattedMap, headOnly)
+    const gzipBuffer = await resolveEntryGzip(result.data, result.position)
+    sendGzippedBuffer(req, res, 200, gzipBuffer, headOnly)
   } catch (err) {
     if (err instanceof UnsupportedParamError) {
       sendError(req, res, 400, err.message, { supportedParams: err.supportedParams }, headOnly)
