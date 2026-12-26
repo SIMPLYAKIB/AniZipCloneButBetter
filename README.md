@@ -1,5 +1,11 @@
 # anime-mappings-api
 
+> [!WARNING]
+> # 🚧 UNDER MAINTENANCE 🚧
+> **This repository is currently under maintenance.** Some features, files, or APIs may be temporarily broken or unavailable. Please check back later.
+
+![Maintenance](https://img.shields.io/badge/Status-Under%20Maintenance-orange?style=for-the-badge&logo=github)
+
 A fast, standalone, zero-UI HTTP server created and maintained by **SIMPLYAKIB** that serves episode-by-episode anime mappings and metadata through a single `/mappings` endpoint.
 
 Anime IDs and season-to-episode mappings come from **[SIMPLYAKIB/Mappings](https://github.com/SIMPLYAKIB/Mappings)**:
